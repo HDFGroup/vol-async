@@ -9120,6 +9120,7 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
     bool                        is_blocking = false;
     hbool_t                     acquired    = false;
     unsigned int                mutex_count = 1;
+    bool                        prev_push_state;
 #ifdef MPI_VERSION
     H5FD_mpio_xfer_t xfer_mode = H5FD_MPIO_INDEPENDENT;
 #endif
@@ -9141,7 +9142,7 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
         /*     goto error; */
     }
 
-    async_instance_g->prev_push_state = async_instance_g->start_abt_push;
+    prev_push_state = aid->start_abt_push;
 
     if ((args = (async_dataset_write_args_t *)calloc(1, sizeof(async_dataset_write_args_t))) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -9267,10 +9268,8 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
         *req                    = (void *)new_req;
     }
     // Comment out the code below to allow implicit mode async dset write
-    else {
-        is_blocking                      = true;
-        async_instance_g->start_abt_push = true;
-    }
+    else
+        is_blocking = true;
 
     // Retrieve current library state
     if (H5VLretrieve_lib_state(&async_task->h5_state) < 0) {
@@ -9310,6 +9309,11 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
 
     parent_obj[0]->task_cnt++;
     parent_obj[0]->pool_ptr = &aid->pool;
+
+    // A write can block even with a request when the copy budget is exhausted.
+    // Let predecessor tasks dispatch queued work while the caller waits.
+    if (is_blocking)
+        aid->start_abt_push = true;
 
 #ifdef MPI_VERSION
     H5Pget_dxpl_mpio(plist_id, &xfer_mode);
@@ -9355,7 +9359,8 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
     }
 
     // Restore async operation state
-    async_instance_g->start_abt_push = async_instance_g->prev_push_state;
+    if (is_blocking)
+        aid->start_abt_push = prev_push_state;
 
     func_leave(__func__);
 
@@ -9364,7 +9369,8 @@ done:
 error:
     fprintf(fout_g, "  [ASYNC VOL ERROR] %s\n", __func__);
     // Restore async operation state
-    async_instance_g->start_abt_push = async_instance_g->prev_push_state;
+    if (is_blocking)
+        aid->start_abt_push = prev_push_state;
 
     if (lock_parent) {
         if (ABT_mutex_unlock(parent_obj[0]->obj_mutex) != ABT_SUCCESS)
