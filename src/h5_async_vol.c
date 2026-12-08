@@ -31,6 +31,7 @@ works, and perform publicly and display publicly, and to permit others to do so.
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -151,8 +152,11 @@ typedef struct async_task_t {
     obj_op_type_t         op;
     struct H5VL_async_t * async_obj;
     ABT_eventual          eventual;
-    int                   in_abt_pool;
-    int                   is_done;
+    atomic_uint           ref_count; /* Queue, requests, dependencies, and waiters */
+    atomic_bool           in_abt_pool;
+    atomic_bool           is_done;
+    bool                  dispatch_failed;
+    struct H5VL_async_t * file; /* Queue identity, recorded before dispatch */
     ABT_thread            abt_thread;
     hid_t                 err_stack;
     int                   n_dep;
@@ -187,7 +191,6 @@ typedef struct H5VL_async_t {
     int                  task_cnt;
     int                  attempt_check_cnt;
     ABT_mutex            obj_mutex;
-    ABT_pool *           pool_ptr;
     hbool_t              is_col_meta;
 #ifdef ENABLE_WRITE_MEMCPY
     hsize_t data_size;
@@ -197,6 +200,9 @@ typedef struct H5VL_async_t {
 typedef struct async_qhead_t {
     ABT_mutex     head_mutex;
     async_task_t *queue;
+    async_task_t *active;
+    unsigned int  blocking_waiters;
+    bool          dispatch_requested;
 } async_qhead_t;
 
 typedef struct async_instance_t {
@@ -213,7 +219,7 @@ typedef struct async_instance_t {
     bool          ex_fclose;             /* Delay background thread execution until file close */
     bool          ex_gclose;             /* Delay background thread execution until group close */
     bool          ex_dclose;             /* Delay background thread execution until dset close */
-    bool          start_abt_push;        /* Start pushing tasks to Argobots pool */
+    atomic_bool   start_abt_push;        /* Start pushing tasks to Argobots pool */
     bool          prev_push_state;       /* Previous state of start_abt_push before a change*/
     bool          pause;                 /* Pause background thread execution */
     bool          disable_implicit_file; /* Disable implicit async execution globally */
@@ -648,6 +654,10 @@ hid_t             async_error_class_g  = H5I_INVALID_HID;
 /* Helper routines */
 static H5VL_async_t *H5VL_async_new_obj(void *under_obj, hid_t under_vol_id);
 static herr_t        H5VL_async_free_obj(H5VL_async_t *obj, const char *call_func);
+static void          release_async_task(async_task_t *task, const char *call_func);
+static bool          async_queue_is_active(void);
+static herr_t        push_task_to_abt_pool(async_qhead_t *qhead, ABT_pool pool, const char *call_func);
+static herr_t        block_and_wait_task(async_task_t *async_task, const char *call_func);
 
 /* "Management" callbacks */
 static herr_t H5VL_async_init(hid_t vipl_id);
@@ -1150,12 +1160,6 @@ async_instance_finalize(void)
         ret_val = -1;
     }
 
-    abt_ret = ABT_mutex_free(&async_instance_g->qhead.head_mutex);
-    if (ABT_SUCCESS != abt_ret) {
-        fprintf(stderr, "  [ASYNC VOL ERROR] %s with head_mutex free\n", __func__);
-        ret_val = -1;
-    }
-
     if (async_instance_g->num_xstreams) {
         for (i = 0; i < async_instance_g->num_xstreams; i++) {
             ABT_xstream_join(async_instance_g->xstreams[i]);
@@ -1163,6 +1167,19 @@ async_instance_finalize(void)
         }
         free(async_instance_g->xstreams);
         /* Pool gets implicitly freed */
+    }
+
+    async_task_t *task, *next;
+    DL_FOREACH_SAFE(async_instance_g->qhead.queue, task, next)
+    {
+        DL_DELETE(async_instance_g->qhead.queue, task);
+        release_async_task(task, __func__);
+    }
+
+    abt_ret = ABT_mutex_free(&async_instance_g->qhead.head_mutex);
+    if (ABT_SUCCESS != abt_ret) {
+        fprintf(stderr, "  [ASYNC VOL ERROR] %s with head_mutex free\n", __func__);
+        ret_val = -1;
     }
 
     free(async_instance_g->progress_scheds);
@@ -1367,7 +1384,7 @@ async_instance_init(int backing_thread_count)
     aid->ex_gclose               = false;
     aid->ex_dclose               = false;
     aid->pause                   = false;
-    aid->start_abt_push          = false;
+    atomic_init(&aid->start_abt_push, false);
     aid->disable_implicit        = false;
     aid->disable_implicit_file   = false;
     aid->delay_time_env          = false;
@@ -1852,13 +1869,16 @@ async_waitall(int is_implicit)
     if (H5TSmutex_release(&mutex_count) < 0)
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with H5TSmutex_release\n", __func__);
 
-    while (async_instance_g && async_instance_g->pool && (async_instance_g->nfopen > 0 || size > 0)) {
+    if (async_instance_g && async_instance_g->pool)
+        push_task_to_abt_pool(&async_instance_g->qhead, async_instance_g->pool, __func__);
+
+    while (async_instance_g && async_instance_g->pool) {
 
         ABT_pool_get_total_size(async_instance_g->pool, &size);
         func_log_int1(__func__, "async_waitall, pool size", size);
         /* printf("H5VLasync_wailall: pool size is %lu\n", size); */
 
-        if (size == 0) {
+        if (size == 0 && !async_queue_is_active()) {
             if (is_implicit)
                 break;
             if (async_instance_g->nfopen == 0)
@@ -1999,28 +2019,35 @@ create_async_task(void)
         return NULL;
     }
 
+    atomic_init(&async_task->ref_count, 1);
+    atomic_init(&async_task->in_abt_pool, false);
+    atomic_init(&async_task->is_done, false);
     async_task->magic = TASK_MAGIC;
 
     return async_task;
 }
 
-/**
- * \ingroup ASYNC
- *
- * \brief Free an async task
- *
- * \param[in] task Async VOL task
- *
- * \details
- *          Free the async task structure, mutex and Argobots eventual.
- *
- */
 static void
-free_async_task(async_task_t *task, const char *call_func)
+retain_async_task(async_task_t *task)
 {
+    atomic_fetch_add(&task->ref_count, 1);
+}
+
+/* Drop a task reference from an HDF5 context without holding the queue lock. */
+static void
+release_async_task(async_task_t *task, const char *call_func)
+{
+    if (atomic_fetch_sub(&task->ref_count, 1) != 1)
+        return;
+
     func_enter(__func__, call_func);
 
     assert(task->magic == TASK_MAGIC);
+
+    if (task->abt_thread && ABT_thread_free(&task->abt_thread) != ABT_SUCCESS) {
+        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_thread_free\n", __func__);
+        return;
+    }
 
     ABT_mutex_lock(task->task_mutex);
 
@@ -2029,11 +2056,13 @@ free_async_task(async_task_t *task, const char *call_func)
 
     if (ABT_eventual_free(&task->eventual) != ABT_SUCCESS) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_eventual_free\n", __func__);
+        ABT_mutex_unlock(task->task_mutex);
         return;
     }
     /* if (task->children) free(task->children); */
-    if (task->dep_tasks)
-        free(task->dep_tasks);
+    for (int i = 0; i < task->n_dep; i++)
+        release_async_task(task->dep_tasks[i], call_func);
+    free(task->dep_tasks);
 
     if (task->err_stack != 0)
         H5Eclose_stack(task->err_stack);
@@ -2045,16 +2074,12 @@ free_async_task(async_task_t *task, const char *call_func)
         return;
     }
 
-    if (task->abt_thread)
-        ABT_thread_free(&task->abt_thread);
-
     if (task->parent_objs)
         free(task->parent_objs);
 
     if (task->name)
         free(task->name);
 
-    memset(task, 0, sizeof(async_task_t));
     free(task);
 
     func_leave(__func__);
@@ -2082,6 +2107,7 @@ static void
 free_file_async_resources_fn(H5VL_async_t *file, const char *call_func)
 {
     async_task_t *task_iter, *tmp;
+    async_task_t *retired = NULL;
 
     func_enter(__func__, call_func);
 
@@ -2099,14 +2125,10 @@ free_file_async_resources_fn(H5VL_async_t *file, const char *call_func)
 
     DL_FOREACH_SAFE(async_instance_g->qhead.queue, task_iter, tmp)
     {
-        if (task_iter->async_obj && task_iter->async_obj->file_async_obj == file->file_async_obj) {
-            func_log_str(__func__, "delete task from queue:", task_iter->name);
-            // Defer the file close task free operation to later request free so H5ESwait works even after
-            // file is closed
-            if (task_iter->func != async_file_close_fn && task_iter->magic == TASK_MAGIC) {
-                DL_DELETE(async_instance_g->qhead.queue, task_iter);
-                free_async_task(task_iter, __func__);
-            }
+        if (task_iter->file == file->file_async_obj && task_iter->is_done &&
+            task_iter->func != async_file_close_fn) {
+            DL_DELETE(async_instance_g->qhead.queue, task_iter);
+            DL_APPEND(retired, task_iter);
         }
     }
 
@@ -2114,8 +2136,11 @@ free_file_async_resources_fn(H5VL_async_t *file, const char *call_func)
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
     }
 
-    // File object is freed later at request free time for event set to working after file close
-    /* free(file); */
+    // Event-set requests keep their references after the queue drops its own.
+    DL_FOREACH_SAFE(retired, task_iter, tmp)
+    {
+        release_async_task(task_iter, call_func);
+    }
 
     func_leave(__func__);
 
@@ -2156,482 +2181,162 @@ add_to_dep_task(async_task_t *task, async_task_t *parent_task)
     }
     else if (task->n_dep == task->n_dep_alloc) {
         // Need to expand alloc
-        task->dep_tasks =
-            (async_task_t **)realloc(task->dep_tasks, task->n_dep_alloc * 2 * sizeof(async_task_t *));
-        if (task->dep_tasks == NULL) {
+        async_task_t **dep_tasks = realloc(task->dep_tasks, task->n_dep_alloc * 2 * sizeof(*dep_tasks));
+        if (dep_tasks == NULL) {
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s realloc failed\n", __func__);
             return -1;
         }
+        task->dep_tasks = dep_tasks;
         task->n_dep_alloc *= 2;
     }
 
+    retain_async_task(parent_task);
     task->dep_tasks[task->n_dep] = parent_task;
     task->n_dep++;
 
     return 0;
 }
 
-/**
- * \ingroup ASYNC
- *
- * \brief Get the number of tasks in Argobots pool, without locking queue mutex
- *
- * \param[in] task Async task
- *
- * \return int
- *
- * \details Retrieve the number of tasks already pushed into the Argobots pool by iterating through
- *          all existing tasks and check their Argobots running state.
- *
- */
-static size_t
-get_n_running_task_in_queue_nolock(async_task_t *task, const char *call_func)
+static bool
+async_queue_is_active(void)
 {
-    size_t           pool_size = 0;
-    ABT_thread_state thread_state;
-    async_task_t *   task_elt;
-    ABT_thread       self_thread;
-    ABT_bool         is_equal;
+    async_qhead_t *qhead = &async_instance_g->qhead;
+    bool           active;
 
-    if (task == NULL || task->async_obj == NULL || task->async_obj->pool_ptr == NULL)
+    if (ABT_mutex_lock(qhead->head_mutex) != ABT_SUCCESS)
+        return true;
+
+    active = qhead->active != NULL;
+    ABT_mutex_unlock(qhead->head_mutex);
+    return active;
+}
+
+static bool
+async_queue_is_worker(void)
+{
+    async_qhead_t *qhead = &async_instance_g->qhead;
+    ABT_thread     self;
+    ABT_bool       is_worker = ABT_FALSE;
+
+    if (ABT_thread_self(&self) != ABT_SUCCESS)
+        return false;
+
+    if (ABT_mutex_lock(qhead->head_mutex) != ABT_SUCCESS)
+        return false;
+
+    if (qhead->active)
+        ABT_thread_equal(self, qhead->active->abt_thread, &is_worker);
+    ABT_mutex_unlock(qhead->head_mutex);
+    return is_worker == ABT_TRUE;
+}
+
+static void async_file_create_fn(void *arg);
+static void async_file_open_fn(void *arg);
+static void run_queued_task(void *arg);
+
+/* Queue state and dependency registration share the queue lock. */
+static bool
+task_is_ready(const async_task_t *task)
+{
+    for (int i = 0; i < task->n_dep; i++)
+        if (!task->dep_tasks[i]->is_done)
+            return false;
+    return true;
+}
+
+static void
+publish_task_completion(async_task_t *task)
+{
+    task->in_abt_pool = false;
+    task->is_done = true;
+    ABT_eventual_set(task->eventual, NULL, 0);
+}
+
+/* The caller holds the queue lock. Never wait for a dependency here. */
+static herr_t
+dispatch_ready_task(async_qhead_t *qhead, ABT_pool pool, const char *call_func)
+{
+    async_task_t *task;
+    herr_t        ret = 0;
+
+    if (qhead->active)
         return 0;
 
-    if (ABT_pool_get_total_size(*(task->async_obj->pool_ptr), &pool_size) != ABT_SUCCESS)
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_pool_get_total_size\n", __func__);
+    DL_FOREACH(qhead->queue, task)
+    {
+        if (task->is_done || !task_is_ready(task))
+            continue;
 
-    if (pool_size == 0) {
-        if (ABT_thread_self(&self_thread) != ABT_SUCCESS)
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_thread_self\n", __func__);
-
-        DL_FOREACH(async_instance_g->qhead.queue, task_elt)
-        {
-            if (task_elt && task_elt->abt_thread) {
-                ABT_thread_equal(task_elt->abt_thread, self_thread, &is_equal);
-                if (task_elt && task_elt->abt_thread != NULL && is_equal == false) {
-                    ABT_thread_get_state(task_elt->abt_thread, &thread_state);
-                    if (thread_state != ABT_THREAD_STATE_TERMINATED) {
-                        pool_size++;
-                        break;
-                    }
-                }
-            }
+        /* Publish the active task before the worker can complete it. */
+        if (ABT_thread_create(pool, run_queued_task, task, ABT_THREAD_ATTR_NULL, &task->abt_thread) ==
+            ABT_SUCCESS) {
+            qhead->active = task;
+            task->in_abt_pool = true;
+            return ret;
         }
+
+        fprintf(fout_g, "  [ASYNC VOL ERROR] %s ABT_thread_create failed\n", call_func);
+        task->dispatch_failed = true;
+        publish_task_completion(task);
+        ret = -1;
     }
 
-#ifdef ENABLE_DBG_MSG
-    if (async_instance_g && (async_instance_g->mpi_rank == ASYNC_DBG_MSG_RANK || -1 == ASYNC_DBG_MSG_RANK)) {
-        func_log_int1(__func__, "pool size", (int)pool_size);
-        func_log_str(__func__, "called by", call_func);
-    }
-#endif
-
-    return pool_size;
+    qhead->dispatch_requested = false;
+    return ret;
 }
 
-/**
- * \ingroup ASYNC
- *
- * \brief Get the number of tasks in Argobots pool
- *
- * \param[in] task Async task
- *
- * \return int
- *
- * \details Retrieve the number of tasks already pushed into the Argobots pool by iterating through
- *          all existing tasks and check their Argobots running state.
- *
- */
-static size_t
-get_n_running_task_in_queue(async_task_t *task, const char *call_func)
-{
-    size_t           pool_size = 0;
-    ABT_thread_state thread_state;
-    async_task_t *   task_elt;
-    ABT_thread       self_thread;
-    ABT_bool         is_equal;
-
-    if (task == NULL || task->async_obj == NULL || task->async_obj->pool_ptr == NULL)
-        return 0;
-
-    if (ABT_mutex_lock(async_instance_g->qhead.head_mutex) != ABT_SUCCESS) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_lock\n", __func__);
-        return -1;
-    }
-
-    if (ABT_pool_get_total_size(*(task->async_obj->pool_ptr), &pool_size) != ABT_SUCCESS)
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_pool_get_total_size\n", __func__);
-
-    if (pool_size == 0) {
-        if (ABT_thread_self(&self_thread) != ABT_SUCCESS)
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_thread_self\n", __func__);
-
-        DL_FOREACH(async_instance_g->qhead.queue, task_elt)
-        {
-            if (task_elt && task_elt->abt_thread) {
-                ABT_thread_equal(task_elt->abt_thread, self_thread, &is_equal);
-                if (task_elt && task_elt->abt_thread != NULL && is_equal == false) {
-                    ABT_thread_get_state(task_elt->abt_thread, &thread_state);
-                    if (thread_state != ABT_THREAD_STATE_TERMINATED) {
-                        pool_size++;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (ABT_mutex_unlock(async_instance_g->qhead.head_mutex) != ABT_SUCCESS) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
-        return -1;
-    }
-
-#ifdef ENABLE_DBG_MSG
-    if (async_instance_g && (async_instance_g->mpi_rank == ASYNC_DBG_MSG_RANK || -1 == ASYNC_DBG_MSG_RANK)) {
-        func_log_int1(__func__, "pool size", (int)pool_size);
-        func_log_str(__func__, "called by", call_func);
-    }
-#endif
-
-    return pool_size;
-}
-
-/**
- * \ingroup ASYNC
- *
- * \brief Get the number of tasks in Argobots pool.
- *
- * \param[in] async_obj Async object
- *
- * \return int
- *
- * \details Retrieve the number of tasks already pushed into the Argobots pool but iterating through
- *          all existing tasks and check their Argobots running state.
- *
- */
-int
-get_n_running_task_in_queue_obj(H5VL_async_t *async_obj, const char *call_func)
-{
-    size_t           pool_size = 0;
-    ABT_thread_state thread_state;
-    async_task_t *   task_elt;
-    ABT_thread       self_thread;
-    ABT_bool         is_equal;
-
-    if (async_obj == NULL)
-        return 0;
-
-    if (ABT_mutex_lock(async_instance_g->qhead.head_mutex) != ABT_SUCCESS) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_lock\n", __func__);
-        return -1;
-    }
-
-    if (async_obj->pool_ptr && ABT_pool_get_total_size(*(async_obj->pool_ptr), &pool_size) != ABT_SUCCESS)
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_pool_get_total_size\n", __func__);
-
-    if (pool_size == 0) {
-        if (ABT_thread_self(&self_thread) != ABT_SUCCESS)
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_thread_self\n", __func__);
-
-        DL_FOREACH(async_instance_g->qhead.queue, task_elt)
-        {
-            ABT_thread_equal(task_elt->abt_thread, self_thread, &is_equal);
-            if (task_elt && task_elt->abt_thread != NULL && is_equal == false) {
-                ABT_thread_get_state(task_elt->abt_thread, &thread_state);
-                if (thread_state != ABT_THREAD_STATE_TERMINATED)
-                    pool_size++;
-            }
-        }
-    }
-
-    if (ABT_mutex_unlock(async_instance_g->qhead.head_mutex) != ABT_SUCCESS) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock head_mutex\n", __func__);
-        return -1;
-    }
-#ifdef ENABLE_DBG_MSG
-    func_log_int1(__func__, "pool size", (int)pool_size);
-    func_log_str(__func__, "called by", call_func);
-#endif
-
-    return pool_size;
-}
-
-/**
- * \ingroup ASYNC
- *
- * \brief Wait for a task until completion
- *
- * \param[in] task Async task
- *
- * \return \herr_t
- *
- * \details Block and wait for an existing async task to be completed in the background
- *          thread. There may be other async tasks executed before the specified one, and
- *          it does not increase the priority of the current task in any way.
- *
- */
-herr_t
-H5VL_async_task_wait(async_task_t *async_task)
-{
-    hbool_t      acquired    = false;
-    unsigned int mutex_count = 1;
-    hbool_t      tmp         = async_instance_g->start_abt_push;
-
-    async_instance_g->start_abt_push = true;
-
-    func_log(__func__, "release global lock");
-    if (H5TSmutex_release(&mutex_count) < 0)
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with H5TSmutex_release\n", __func__);
-
-#ifdef ENABLE_DBG_MSG
-    if (async_instance_g && (async_instance_g->mpi_rank == ASYNC_DBG_MSG_RANK || -1 == ASYNC_DBG_MSG_RANK))
-        func_log_int1(__func__, "release mutex count", (int)mutex_count);
-#endif
-
-    if (async_task->is_done != 1)
-        ABT_eventual_wait(async_task->eventual, NULL);
-
-    while (false == acquired && mutex_count > 0) {
-        if (H5TSmutex_acquire(mutex_count, &acquired) < 0)
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s with H5TSmutex_acquire\n", __func__);
-        if (false == acquired)
-            usleep(1000);
-    }
-    func_log_int1(__func__, "acquired global lock, count", mutex_count);
-
-    func_log_int1(__func__, "reacquired global lock, count", (int)mutex_count);
-
-    async_instance_g->start_abt_push = tmp;
-
-    return 0;
-}
-
-/**
- * \ingroup ASYNC
- *
- * \brief Push a task to Argobots pool for background thread execution.
- *
- * \param[in] qhead Head pointer of the async queue
- * \param[in] pool  Argobots pool
- *
- * \return \herr_t
- *
- * \details Push a task from the async queue that can be executed without dependency requirements,
- *          first checks the type of the task to see whether it has dependency, if so, go over all
- *          its dependent parents and only execute it if all of them are completed.
- *
- */
 static herr_t
 push_task_to_abt_pool(async_qhead_t *qhead, ABT_pool pool, const char *call_func)
 {
-    int              i, is_dep_done = 1, ntask = 0, locked = 0, ret_val = 0;
-    ABT_thread_state thread_state;
-    async_task_t *   task_elt;
-
-    assert(qhead);
-
-#ifdef ENABLE_DBG_MSG
-    if (async_instance_g && (async_instance_g->mpi_rank == ASYNC_DBG_MSG_RANK || -1 == ASYNC_DBG_MSG_RANK))
-        fprintf(fout_g, "  [ASYNC VOL DBG] entering %s, called by [%s], push=%d\n", __func__, call_func,
-                async_instance_g->start_abt_push);
-#endif
-
-    if (NULL == qhead->queue) {
-        func_log(__func__, "qhead->queue is NULL");
-        goto done;
-    }
-
-    if (ABT_mutex_lock(qhead->head_mutex) != ABT_SUCCESS) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_lock\n", __func__);
+    if (ABT_mutex_lock(qhead->head_mutex) != ABT_SUCCESS)
         return -1;
-    }
-    else
-        locked = 1;
 
-    DL_FOREACH(qhead->queue, task_elt)
-    {
-        if (task_elt->is_done == 1 || task_elt->in_abt_pool == 1)
-            continue;
-
-#ifdef ENABLE_DBG_MSG
-        if (async_instance_g &&
-            (async_instance_g->mpi_rank == ASYNC_DBG_MSG_RANK || -1 == ASYNC_DBG_MSG_RANK))
-            fprintf(fout_g, "  [ASYNC VOL DBG] checking task func [%p] dependency\n", task_elt->func);
-#endif
-        is_dep_done = 1;
-        // Check if dependent tasks are finished
-        for (i = 0; i < task_elt->n_dep; i++) {
-
-            /* // If dependent parent failed, do not push to Argobots pool */
-            /* if (task_elt->dep_tasks[i]->err_stack != 0) { */
-            /*     task_elt->err_stack = H5Ecreate_stack(); */
-            /*     H5Eappend_stack(task_elt->err_stack, task_elt->dep_tasks[i]->err_stack, false); */
-            /*     H5Epush(task_elt->err_stack, __FILE__, __func__, __LINE__, async_error_class_g, */
-            /*         H5E_VOL, H5E_CANTCREATE, "Parent task failed"); */
-
-            /* #ifdef PRINT_ERROR_STACK */
-            /*     H5Eprint2(task_elt->err_stack, fout_g); */
-            /* #endif */
-            /*     DL_DELETE(qhead->queue, task_elt); */
-            /*     task_elt->prev = NULL; */
-            /*     task_elt->next = NULL; */
-            /*     is_dep_done = 0; */
-            /*     break; */
-            /* } */
-
-            if (task_elt->dep_tasks[i]->is_done == 1)
-                continue;
-            else {
-                is_dep_done = 0;
-#ifdef ENABLE_DBG_MSG
-                if (async_instance_g &&
-                    (async_instance_g->mpi_rank == ASYNC_DBG_MSG_RANK || -1 == ASYNC_DBG_MSG_RANK))
-                    fprintf(fout_g, "  [ASYNC VOL DBG] [%p] has dependent [%p] not finished\n",
-                            task_elt->func, task_elt->dep_tasks[i]->func);
-#endif
-            }
-
-            if (task_elt && task_elt->dep_tasks[i] && NULL != task_elt->dep_tasks[i]->abt_thread) {
-                if (ABT_thread_get_state(task_elt->dep_tasks[i]->abt_thread, &thread_state) != ABT_SUCCESS) {
-                    fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_thread_get_state\n", __func__);
-                    return -1;
-                }
-
-                if (thread_state != ABT_THREAD_STATE_TERMINATED) {
-#ifdef ENABLE_DBG_MSG
-                    if (async_instance_g &&
-                        (async_instance_g->mpi_rank == ASYNC_DBG_MSG_RANK || -1 == ASYNC_DBG_MSG_RANK))
-                        fprintf(fout_g, "  [ASYNC VOL DBG] wait dep task [%p], thread_state %d\n",
-                                task_elt->dep_tasks[i]->func, thread_state);
-#endif
-
-                    if (locked && ABT_mutex_unlock(qhead->head_mutex) != ABT_SUCCESS) {
-                        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
-                        return -1;
-                    }
-                    // Dependent task already in abt pool, release lock and wait for it to finish
-                    H5VL_async_task_wait(task_elt->dep_tasks[i]);
-
-                    if (ABT_mutex_unlock(qhead->head_mutex) != ABT_SUCCESS) {
-                        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
-                        return -1;
-                    }
-                    else
-                        locked = 1;
-#ifdef ENABLE_DBG_MSG
-                    if (async_instance_g &&
-                        (async_instance_g->mpi_rank == ASYNC_DBG_MSG_RANK || -1 == ASYNC_DBG_MSG_RANK))
-                        fprintf(fout_g, "  [ASYNC VOL DBG] done waiting for dependent task [%p]\n",
-                                task_elt->dep_tasks[i]->func);
-#endif
-                    is_dep_done = 1;
-                    continue;
-                } // End if thread is not terminated
-            }     // End if dependent task is not finished
-        }         // End for dependent parents of current task
-
-        if (is_dep_done == 0) {
-#ifdef ENABLE_DBG_MSG
-            if (async_instance_g &&
-                (async_instance_g->mpi_rank == ASYNC_DBG_MSG_RANK || -1 == ASYNC_DBG_MSG_RANK))
-                fprintf(fout_g, "  [ASYNC VOL DBG] func [%p] has dependent not finished\n", task_elt->func);
-#endif
-            continue;
-        }
-
-        // Can push the current task to execution
-        if (task_elt && task_elt->is_done == 0 && task_elt->in_abt_pool == 0) {
-            ntask = get_n_running_task_in_queue_nolock(task_elt, __func__);
-            if (ntask > 0) {
-                func_log_int1(__func__, "skipping create thread, ntask in pool", ntask);
-                ret_val = -1;
-                goto done;
-            }
-
-            func_log_int1(__func__, "will create abt thread, ntask in pool", ntask);
-
-            if (ABT_thread_create(pool, task_elt->func, task_elt, ABT_THREAD_ATTR_NULL,
-                                  &task_elt->abt_thread) != ABT_SUCCESS) {
-                fprintf(fout_g, "  [ASYNC VOL ERROR] %s ABT_thread_create failed for %p\n", __func__,
-                        task_elt->func);
-                ret_val = -1;
-                goto done;
-            }
-            else {
-                task_elt->in_abt_pool = 1;
-                ret_val               = 0;
-                goto done;
-            }
-        }
-#ifdef ENABLE_DBG_MSG
-        else {
-            if (async_instance_g &&
-                (async_instance_g->mpi_rank == ASYNC_DBG_MSG_RANK || -1 == ASYNC_DBG_MSG_RANK))
-                fprintf(fout_g, "  [ASYNC VOL DBG] func [%p] is already completed, skip create\n",
-                        task_elt->func);
-        }
-#endif
-    } // End DL_FOREACH(qhead->queue, task_elt)
-
-    ret_val = 0;
-
-done:
-    if (locked && ABT_mutex_unlock(qhead->head_mutex) != ABT_SUCCESS) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
-        return -1;
-    }
-
-    func_leave(__func__);
-
-    return ret_val = 0;
-} // End push_task_to_abt_pool
-
-static void
-remove_task_from_queue(async_task_t *task, const char *func_name)
-{
-    if (ABT_mutex_lock(async_instance_g->qhead.head_mutex) != ABT_SUCCESS) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_lock\n", __func__);
-        return;
-    }
-
-    DL_DELETE(async_instance_g->qhead.queue, task);
-
-    if (ABT_mutex_unlock(async_instance_g->qhead.head_mutex) != ABT_SUCCESS) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
-        return;
-    }
-
-    return;
+    qhead->dispatch_requested = true;
+    herr_t ret = dispatch_ready_task(qhead, pool, call_func);
+    ABT_mutex_unlock(qhead->head_mutex);
+    return ret;
 }
 
-/**
- * \ingroup ASYNC
- *
- * \brief Insert a task to the async queue
- *
- * \param[in] qhead Head pointer of the async queue
- * \param[in] task  Async task
- * \param[in] task_type Type of task
- *
- * \return \herr_t
- *
- * \details This is the main async queue and task management routine. It enforces the following rules:
- *          Any read/write operation must be executed after a prior write operation of same object.
- *          Any write operation must be executed after a prior read operation of same object.
- *          Any collective operation must be executed in same order with regards to other collective
- * operations. There can only be 1 collective operation in execution at any time (amongst all the threads on a
- * process). by the following procedure:
- *          1. Check for collective operation
- *                If collective, create a new CTL, or append it to an existing tail CTL.
- *          2. Check for object dependency.
- *                E.g. a group open depends on its file open/create.
- *                (Rule 1) Any read/write operation depends on a prior write operation of same object.
- *                (Rule 2) Any write operation depends on a prior read operation of same object.
- *                If satisfies any of the above, create a new DTL and insert to it.
- *          3. If the async task is not the above 2, create or insert it to tail RTL.
- *                If current RTL is also head, add to Argobots pool.
- *          4. Any time an async task has completed, push all tasks in the head into Argobots pool.
- *
- */
+static void
+run_queued_task(void *arg)
+{
+    async_task_t  *task = arg;
+    async_qhead_t *qhead = &async_instance_g->qhead;
+
+    task->func(task);
+
+    ABT_mutex_lock(qhead->head_mutex);
+    assert(qhead->active == task);
+    publish_task_completion(task);
+    qhead->active = NULL;
+
+    // Release the active slot and select its successor in one queue transition.
+    if (async_instance_g->start_abt_push || qhead->blocking_waiters || qhead->dispatch_requested ||
+        task->func == async_file_create_fn || task->func == async_file_open_fn)
+        dispatch_ready_task(qhead, async_instance_g->pool, __func__);
+    ABT_mutex_unlock(qhead->head_mutex);
+}
+
+static herr_t
+remove_task_from_queue(async_task_t *task)
+{
+    async_qhead_t *qhead = &async_instance_g->qhead;
+
+    if (ABT_mutex_lock(qhead->head_mutex) != ABT_SUCCESS)
+        return -1;
+    DL_DELETE(qhead->queue, task);
+    ABT_mutex_unlock(qhead->head_mutex);
+    return 0;
+}
+
+static void
+set_request_task(H5VL_async_t *request, async_task_t *task)
+{
+    retain_async_task(task);
+    request->my_task = task;
+}
+
+/* The queue takes the submitter's initial reference when it links the task. */
 static herr_t
 add_task_to_queue(async_qhead_t *qhead, async_task_t *task, task_type_t task_type)
 {
@@ -2649,6 +2354,8 @@ add_task_to_queue(async_qhead_t *qhead, async_task_t *task, task_type_t task_typ
     }
 
     task->type = task_type;
+    if (task->async_obj)
+        task->file = task->async_obj->file_async_obj;
 
     // Need to depend on the object's creation (create/open) task to finish
     /* if (task_type == DEPENDENT) { */
@@ -2739,6 +2446,17 @@ add_task_to_queue(async_qhead_t *qhead, async_task_t *task, task_type_t task_typ
  *          VOL connector and not for a general user.
  *
  */
+static bool
+task_depends_on(async_task_t *task, async_task_t *ancestor)
+{
+    if (task == ancestor)
+        return true;
+    for (int i = 0; i < task->n_dep; i++)
+        if (task_depends_on(task->dep_tasks[i], ancestor))
+            return true;
+    return false;
+}
+
 herr_t
 H5VL_async_set_request_dep(void *request, void *parent_request)
 {
@@ -2761,200 +2479,78 @@ H5VL_async_set_request_dep(void *request, void *parent_request)
     assert(task->magic == TASK_MAGIC);
     assert(parent_task->magic == TASK_MAGIC);
 
-    /* ABT_mutex_lock(task->task_mutex); */
+    async_qhead_t *qhead = &async_instance_g->qhead;
 
-    ret_val = add_to_dep_task(task, parent_task);
-    if (ret_val < 0) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s calloc failed\n", __func__);
+    if (ABT_mutex_lock(qhead->head_mutex) != ABT_SUCCESS)
         return -1;
-    }
 
-    /* ABT_mutex_unlock(task->task_mutex); */
+    ret_val = -1;
+    if (!task->is_done && !task->in_abt_pool && !task_depends_on(parent_task, task))
+        ret_val = add_to_dep_task(task, parent_task);
 
+    ABT_mutex_unlock(qhead->head_mutex);
     return ret_val;
 }
 
-/**
- * \ingroup ASYNC
- *
- * \brief Wait for an object's task until completion
- *
- * \param[in] async_obj Async object pointer
- *
- * \return \herr_t
- *
- * \details Block and wait for an existing async object to be completed in the background
- *          thread. There may be other async tasks executed before the specified one, and
- *          it does not increase the priority of the current task in any way.
- *
- */
+static herr_t
+wait_for_queued_tasks(H5VL_async_t *obj)
+{
+    async_qhead_t *qhead = &async_instance_g->qhead;
+    async_task_t  *task;
+    async_task_t **tasks = NULL;
+    size_t         count = 0, index = 0;
+    herr_t         ret = 0;
+
+    if (ABT_mutex_lock(qhead->head_mutex) != ABT_SUCCESS)
+        return -1;
+
+    DL_FOREACH(qhead->queue, task)
+        if (!task->is_done && (!obj || task->async_obj == obj))
+            count++;
+
+    if (count) {
+        tasks = calloc(count, sizeof(*tasks));
+        if (!tasks) {
+            ABT_mutex_unlock(qhead->head_mutex);
+            return -1;
+        }
+
+        DL_FOREACH(qhead->queue, task)
+        {
+            if (!task->is_done && (!obj || task->async_obj == obj)) {
+                retain_async_task(task);
+                tasks[index++] = task;
+            }
+        }
+    }
+    ABT_mutex_unlock(qhead->head_mutex);
+
+    for (index = 0; index < count; index++) {
+        if (block_and_wait_task(tasks[index], __func__) < 0)
+            ret = -1;
+        release_async_task(tasks[index], __func__);
+    }
+    free(tasks);
+    return ret;
+}
+
 herr_t
 H5VL_async_object_wait(H5VL_async_t *async_obj)
 {
-    async_task_t *task_iter;
-    hbool_t       acquired    = false;
-    unsigned int  mutex_count = 1;
-    hbool_t       tmp         = async_instance_g->start_abt_push;
-
-    func_enter(__func__, NULL);
-
-    async_instance_g->start_abt_push = true;
-
-    if (get_n_running_task_in_queue_obj(async_obj, __func__) == 0)
-        push_task_to_abt_pool(&async_instance_g->qhead, *async_obj->pool_ptr, __func__);
-
-    func_log(__func__, "release global lock");
-    if (H5TSmutex_release(&mutex_count) < 0)
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with H5TSmutex_release\n", __func__);
-
-    // Check for all tasks on this dset of a file
-    // TODO: acquire queue mutex?
-    DL_FOREACH(async_instance_g->qhead.queue, task_iter)
-    {
-        if (task_iter->async_obj == async_obj) {
-            if (task_iter->is_done != 1) {
-                ABT_eventual_wait(task_iter->eventual, NULL);
-            }
-        }
-    }
-
-    while (false == acquired && mutex_count > 0) {
-        if (H5TSmutex_acquire(mutex_count, &acquired) < 0)
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s with H5TSmutex_acquire\n", __func__);
-    }
-    func_log_int1(__func__, "acquired global lock, count", mutex_count);
-
-    func_log_int1(__func__, "set start_abt_push to", tmp);
-    async_instance_g->start_abt_push = tmp;
-
-    func_leave(__func__);
-
-    return 0;
+    return wait_for_queued_tasks(async_obj);
 }
 
-/**
- * \ingroup ASYNC
- *
- * \brief Wait for an object's task until completion
- *
- * \param[in] async_obj Async object pointer
- *
- * \return \herr_t
- *
- * \details Block and wait for an existing async object to be completed in the background
- *          thread. There may be other async tasks executed before the specified one, and
- *          it does not increase the priority of the current task in any way.
- *          This function is used specifically for H5Dwait.
- *
- */
 herr_t
 H5VL_async_dataset_wait(H5VL_async_t *async_obj)
 {
-    async_task_t *task_iter;
-    hbool_t       acquired    = false;
-    unsigned int  mutex_count = 1;
-    hbool_t       tmp         = async_instance_g->start_abt_push;
-
-    func_enter(__func__, NULL);
-
-    async_instance_g->start_abt_push = true;
-
-    if (get_n_running_task_in_queue_obj(async_obj, __func__) == 0)
-        push_task_to_abt_pool(&async_instance_g->qhead, *async_obj->pool_ptr, __func__);
-
-    func_log(__func__, "release global lock");
-    if (H5TSmutex_release(&mutex_count) < 0)
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with H5TSmutex_release\n", __func__);
-
-    // Check for all tasks on this dset of a file
-
-    DL_FOREACH(async_instance_g->qhead.queue, task_iter)
-    {
-        if (task_iter->async_obj == async_obj) {
-            if (task_iter->is_done != 1) {
-                ABT_eventual_wait(task_iter->eventual, NULL);
-            }
-        }
-    }
-
-    while (false == acquired && mutex_count > 0) {
-        if (H5TSmutex_acquire(mutex_count, &acquired) < 0)
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s with H5TSmutex_acquire\n", __func__);
-    }
-    func_log_int1(__func__, "acquired global lock, count", mutex_count);
-
-    func_log_int1(__func__, "set start_abt_push to", tmp);
-
-    async_instance_g->start_abt_push = tmp;
-
-    func_leave(__func__);
-
-    return 0;
+    return wait_for_queued_tasks(async_obj);
 }
 
-/**
- * \ingroup ASYNC
- *
- * \brief Wait for an object's task until completion
- *
- * \param[in] async_obj Async object pointer
- *
- * \return \herr_t
- *
- * \details Block and wait for an existing async object to be completed in the background
- *          thread. There may be other async tasks executed before the specified one, and
- *          it does not increase the priority of the current task in any way.
- *          This function is used specifically for H5Fwait.
- *
- */
 herr_t
 H5VL_async_file_wait(H5VL_async_t *async_obj)
 {
-    async_task_t *task_iter;
-    hbool_t       acquired    = false;
-    unsigned int  mutex_count = 1;
-    hbool_t       tmp         = async_instance_g->start_abt_push;
-
-    func_enter(__func__, NULL);
-
-    async_instance_g->start_abt_push = true;
-
-    if (get_n_running_task_in_queue_obj(async_obj, __func__) == 0 && async_instance_g->qhead.queue != NULL)
-        push_task_to_abt_pool(&async_instance_g->qhead, *async_obj->pool_ptr, __func__);
-
-    func_log(__func__, "release global lock");
-    if (H5TSmutex_release(&mutex_count) < 0)
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with H5TSmutex_release\n", __func__);
-
-    // Check for all tasks on this dset of a file
-    DL_FOREACH(async_instance_g->qhead.queue, task_iter)
-    {
-        if (task_iter->is_done != 1) {
-            ABT_eventual_wait(task_iter->eventual, NULL);
-        }
-        /* if (NULL != task_iter->abt_thread) { */
-        /* if (NULL != task_iter->abt_task) { */
-        /* ABT_thread_get_state(task_iter->abt_thread, &thread_state); */
-        /* if (ABT_THREAD_STATE_TERMINATED != thread_state) */
-        /* ABT_eventual_wait(task_iter->eventual, NULL); */
-        /* ABT_task_get_state (task_iter->abt_task, &state); */
-        /* if (ABT_TASK_STATE_TERMINATED != state) */
-        /*     ABT_eventual_wait(task_iter->eventual, NULL); */
-        /* } */
-    }
-
-    while (false == acquired && mutex_count > 0) {
-        if (H5TSmutex_acquire(mutex_count, &acquired) < 0)
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s with H5TSmutex_acquire\n", __func__);
-    }
-    func_log_int1(__func__, "acquired global lock, count", mutex_count);
-
-    func_log_int1(__func__, "set start_abt_push to", tmp);
-    async_instance_g->start_abt_push = tmp;
-
-    func_leave(__func__);
-
-    return 0;
+    assert(async_obj);
+    return wait_for_queued_tasks(NULL);
 }
 
 /**
@@ -2974,9 +2570,7 @@ H5VL_async_start()
     assert(async_instance_g);
     async_instance_g->start_abt_push = true;
     async_instance_g->pause          = false;
-    if (async_instance_g && NULL != async_instance_g->qhead.queue)
-        push_task_to_abt_pool(&async_instance_g->qhead, async_instance_g->pool, __func__);
-    return 0;
+    return push_task_to_abt_pool(&async_instance_g->qhead, async_instance_g->pool, __func__);
 }
 
 /**
@@ -3365,123 +2959,20 @@ check_parent_task(H5VL_async_t *parent_obj)
 
     return ret_val;
 }
-/**
- * \ingroup ASYNC
- *
- * \brief Execute all dependent parent tasks
- *
- * \param[in] task Async task
- *
- * \details Execute all the parent tasks of a given tasks recursively. If task already in
- *          the Argobots pool, wait for it, otherwise execute in current thread.
- *
- */
-static void
-execute_parent_task_recursive(async_task_t *task)
-{
-    int          i;
-    hbool_t      acquired    = false;
-    unsigned int mutex_count = 0;
-
-    if (task == NULL || task->is_done == 1)
-        return;
-
-    for (i = 0; i < task->n_dep; i++)
-        execute_parent_task_recursive(task->dep_tasks[i]);
-
-    if (task->in_abt_pool == 1) {
-        func_log(__func__, "release global lock");
-        if (H5TSmutex_release(&mutex_count) < 0) {
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5TSmutex_release failed\n", __func__);
-            return;
-        }
-
-        func_log(__func__, "wait for argobots task");
-        if (ABT_eventual_wait(task->eventual, NULL) != ABT_SUCCESS) {
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_eventual_wait\n", __func__);
-            return;
-        }
-        while (acquired == false && mutex_count > 0) {
-            if (H5TSmutex_acquire(mutex_count, &acquired) < 0) {
-                fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5TSmutex_acquire failed\n", __func__);
-                return;
-            }
-        }
-        func_log_int1(__func__, "global lock acquired, count", mutex_count);
-    }
-    else {
-        task->func(task);
-    }
-    func_log(__func__, "finished executing task");
-}
-
-/**
- * \ingroup ASYNC
- *
- * \brief Realize a future object
- *
- * \param[in] _future_object Future object
- * \param[in] actual_object_id Realized future object
- *
- * \return \herr_t
- *
- * \details Execute all the parent tasks of a given tasks recursively.
- *
- */
 static herr_t
 async_realize_future_cb(void *_future_object, hid_t *actual_object_id)
 {
-    hbool_t             acquired      = false;
-    unsigned int        mutex_count   = 0;
-    async_future_obj_t *future_object = (async_future_obj_t *)_future_object;
+    async_future_obj_t *future_object = _future_object;
 
-    // Drain the existing tasks in Argobots pool first
-    while (get_n_running_task_in_queue(future_object->task, __func__) != 0) {
-        func_log(__func__, "release global lock");
-        if (H5TSmutex_release(&mutex_count) < 0) {
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5TSmutex_release failed\n", __func__);
+    if (future_object->id == H5I_INVALID_HID) {
+        if (!future_object->task || block_and_wait_task(future_object->task, __func__) < 0)
             return -1;
-        }
-        usleep(1000);
-    }
-    while (mutex_count > 0 && acquired == false) {
-        if (H5TSmutex_acquire(mutex_count, &acquired) < 0) {
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5TSmutex_acquire failed\n", __func__);
+        if (future_object->id == H5I_INVALID_HID)
             return -1;
-        }
     }
-    func_log_int1(__func__, "global lock acquired, count", mutex_count);
 
-    if (H5I_INVALID_HID == future_object->id) {
-        /* Execute the task, recursively executing any parent tasks first */
-        assert(future_object->task);
-        execute_parent_task_recursive(future_object->task);
-
-        if (future_object->task) {
-            func_log(__func__, "release global lock");
-            if (H5TSmutex_release(&mutex_count) < 0) {
-                fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5TSmutex_release failed\n", __func__);
-                return -1;
-            }
-            if (ABT_eventual_wait(future_object->task->eventual, NULL) != ABT_SUCCESS) {
-                fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_eventual_wait\n", __func__);
-                return -1;
-            }
-            while (acquired == false && mutex_count > 0) {
-                if (H5TSmutex_acquire(mutex_count, &acquired) < 0) {
-                    fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5TSmutex_acquire failed\n", __func__);
-                    return -1;
-                }
-                func_log_int1(__func__, "acquired global lock, count", mutex_count);
-            }
-        }
-
-        assert(H5I_INVALID_HID != future_object->id);
-    }
-    /* Set the ID to return */
     *actual_object_id = future_object->id;
-
-    return (0);
+    return 0;
 }
 
 /**
@@ -5179,9 +4670,38 @@ free_native_object_optional_args(async_object_optional_args_t *args)
 static herr_t
 block_and_wait_task(async_task_t *async_task, const char *call_func)
 {
-    hbool_t      acquired    = false;
-    unsigned int mutex_count = 0;
-    herr_t       ret_val     = 0;
+    hbool_t        acquired    = false;
+    unsigned int   mutex_count = 0;
+    herr_t         ret_val     = 0;
+    async_qhead_t *qhead       = &async_instance_g->qhead;
+    bool           on_worker;
+    bool           run_inline = false;
+
+    if (async_task->is_done)
+        return (async_task->err_stack || async_task->dispatch_failed) ? -1 : 0;
+
+    on_worker = async_queue_is_worker();
+    retain_async_task(async_task);
+    if (ABT_mutex_lock(qhead->head_mutex) != ABT_SUCCESS) {
+        release_async_task(async_task, call_func);
+        return -1;
+    }
+    if (on_worker && !async_task->is_done) {
+        // A callback's synchronous HDF5 operation runs within the active task.
+        // It cannot wait for work that depends on the enclosing task returning.
+        if (async_task->in_abt_pool || !task_is_ready(async_task)) {
+            ABT_mutex_unlock(qhead->head_mutex);
+            release_async_task(async_task, call_func);
+            return -1;
+        }
+        async_task->in_abt_pool = true;
+        run_inline = true;
+    }
+    else {
+        qhead->blocking_waiters++;
+        dispatch_ready_task(qhead, async_instance_g->pool, call_func);
+    }
+    ABT_mutex_unlock(qhead->head_mutex);
 
     func_log(call_func, "task is set to be blocking");
 
@@ -5193,10 +4713,13 @@ block_and_wait_task(async_task_t *async_task, const char *call_func)
 
     func_log(call_func, "lock released, wait to finish previous task, SYNC MODE now!");
 
-    if (async_instance_g->start_abt_push || get_n_running_task_in_queue(async_task, call_func) == 0)
-        push_task_to_abt_pool(&async_instance_g->qhead, async_instance_g->pool, call_func);
-
-    if (ABT_eventual_wait(async_task->eventual, NULL) != ABT_SUCCESS) {
+    if (run_inline) {
+        async_task->func(async_task);
+        ABT_mutex_lock(qhead->head_mutex);
+        publish_task_completion(async_task);
+        ABT_mutex_unlock(qhead->head_mutex);
+    }
+    else if (ABT_eventual_wait(async_task->eventual, NULL) != ABT_SUCCESS) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_eventual_wait\n", call_func);
         ret_val = -1;
     }
@@ -5214,12 +4737,24 @@ block_and_wait_task(async_task_t *async_task, const char *call_func)
     func_log_int1(call_func, "re-acquired global lock, count", mutex_count);
 
     /* Failed background thread execution */
-    if (async_task->err_stack != 0) {
+    if (async_task->err_stack || async_task->dispatch_failed) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s HDF5 op failed\n", call_func);
         ret_val = -1;
     }
 
+    if (!run_inline) {
+        ABT_mutex_lock(qhead->head_mutex);
+        qhead->blocking_waiters--;
+        ABT_mutex_unlock(qhead->head_mutex);
+    }
+    release_async_task(async_task, call_func);
     return ret_val;
+}
+
+herr_t
+H5VL_async_task_wait(async_task_t *task)
+{
+    return task ? block_and_wait_task(task, __func__) : 0;
 }
 
 static void
@@ -5231,7 +4766,6 @@ async_attr_create_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    ABT_pool *                pool_ptr;
     async_task_t *            task = (async_task_t *)foo;
     async_attr_create_args_t *args = (async_attr_create_args_t *)(task->args);
 
@@ -5245,8 +4779,6 @@ async_attr_create_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -5352,19 +4884,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
 
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -5418,7 +4942,6 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
-    async_obj->pool_ptr       = &aid->pool;
 
 #ifdef ENABLE_WRITE_MEMCPY
     async_obj->data_size = H5Sget_select_npoints(space_id);
@@ -5467,7 +4990,7 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -5481,7 +5004,7 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
     if (H5VLretrieve_lib_state(&async_task->h5_state) < 0) {
         /* fprintf(fout_g,"  [ASYNC VOL ERROR] %s H5VLretrieve_lib_state failed\n", __func__); */
         H5VL_async_free_obj(async_obj, __func__);
-        free_async_task(async_task, __func__);
+        release_async_task(async_task, __func__);
         async_obj = NULL;
         goto error;
     }
@@ -5518,7 +5041,6 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -5544,8 +5066,7 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -5586,7 +5107,6 @@ async_attr_open_fn(void *foo)
     int                     attempt_count         = 0;
     int                     is_lock               = 0;
     hbool_t                 is_lib_state_restored = false;
-    ABT_pool *              pool_ptr;
     async_task_t *          task = (async_task_t *)foo;
     async_attr_open_args_t *args = (async_attr_open_args_t *)(task->args);
 
@@ -5600,8 +5120,6 @@ async_attr_open_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -5701,19 +5219,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
 
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -5777,7 +5287,6 @@ async_attr_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc_
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
-    async_obj->pool_ptr       = &aid->pool;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -5812,7 +5321,7 @@ async_attr_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc_
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -5861,7 +5370,6 @@ async_attr_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc_
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -5887,8 +5395,7 @@ async_attr_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc_
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -5929,7 +5436,6 @@ async_attr_read_fn(void *foo)
     int                     attempt_count         = 0;
     int                     is_lock               = 0;
     hbool_t                 is_lib_state_restored = false;
-    ABT_pool *              pool_ptr;
     async_task_t *          task = (async_task_t *)foo;
     async_attr_read_args_t *args = (async_attr_read_args_t *)(task->args);
     herr_t                  status;
@@ -5944,8 +5450,6 @@ async_attr_read_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -6039,19 +5543,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
 
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -6108,7 +5604,7 @@ async_attr_read(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type_
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -6152,7 +5648,6 @@ async_attr_read(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type_
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (parent_obj->is_obj_valid != 1) {
         if (NULL != parent_obj->create_task) {
@@ -6178,8 +5673,7 @@ async_attr_read(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type_
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -6220,7 +5714,6 @@ async_attr_write_fn(void *foo)
     int                      attempt_count         = 0;
     int                      is_lock               = 0;
     hbool_t                  is_lib_state_restored = false;
-    ABT_pool *               pool_ptr;
     async_task_t *           task = (async_task_t *)foo;
     async_attr_write_args_t *args = (async_attr_write_args_t *)(task->args);
     herr_t                   status;
@@ -6235,8 +5728,6 @@ async_attr_write_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -6330,18 +5821,10 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 
 #ifdef ENABLE_WRITE_MEMCPY
     if (args->free_buf && args->buf) {
@@ -6403,7 +5886,7 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -6468,7 +5951,6 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -6494,8 +5976,7 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -6536,7 +6017,6 @@ async_attr_get_fn(void *foo)
     int                    attempt_count         = 0;
     int                    is_lock               = 0;
     hbool_t                is_lib_state_restored = false;
-    ABT_pool *             pool_ptr;
     async_task_t *         task = (async_task_t *)foo;
     async_attr_get_args_t *args = (async_attr_get_args_t *)(task->args);
     herr_t                 status;
@@ -6551,8 +6031,6 @@ async_attr_get_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -6644,18 +6122,10 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -6711,7 +6181,7 @@ async_attr_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_ob
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -6755,7 +6225,6 @@ async_attr_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_ob
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -6781,8 +6250,7 @@ async_attr_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_ob
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -6823,7 +6291,6 @@ async_attr_specific_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    ABT_pool *                  pool_ptr;
     async_task_t *              task = (async_task_t *)foo;
     async_attr_specific_args_t *args = (async_attr_specific_args_t *)(task->args);
     herr_t                      status;
@@ -6838,8 +6305,6 @@ async_attr_specific_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -6935,18 +6400,10 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -7016,7 +6473,7 @@ async_attr_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -7060,7 +6517,6 @@ async_attr_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -7086,8 +6542,7 @@ async_attr_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -7128,7 +6583,6 @@ async_attr_optional_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    ABT_pool *                  pool_ptr;
     async_task_t *              task = (async_task_t *)foo;
     async_attr_optional_args_t *args = (async_attr_optional_args_t *)(task->args);
     herr_t                      status;
@@ -7143,8 +6597,6 @@ async_attr_optional_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -7236,18 +6688,10 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -7300,7 +6744,7 @@ async_attr_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -7344,7 +6788,6 @@ async_attr_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -7370,8 +6813,7 @@ async_attr_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -7412,7 +6854,6 @@ async_attr_close_fn(void *foo)
     int                      attempt_count         = 0;
     int                      is_lock               = 0;
     hbool_t                  is_lib_state_restored = false;
-    ABT_pool *               pool_ptr;
     async_task_t *           task = (async_task_t *)foo;
     async_attr_close_args_t *args = (async_attr_close_args_t *)(task->args);
     herr_t                   status;
@@ -7427,8 +6868,6 @@ async_attr_close_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -7519,18 +6958,10 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -7587,7 +7018,7 @@ async_attr_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -7631,7 +7062,6 @@ async_attr_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -7657,14 +7087,9 @@ async_attr_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
         aid->start_abt_push = true;
     }
-    /* else { */
-    /*     if (get_n_running_task_in_queue(async_task, __func__) == 0) */
-    /*         push_task_to_abt_pool(&aid->qhead, aid->pool); */
-    /* } */
 
     /* Wait if blocking is needed */
     if (is_blocking) {
@@ -7705,7 +7130,6 @@ async_dataset_create_fn(void *foo)
     int                          attempt_count         = 0;
     int                          is_lock               = 0;
     hbool_t                      is_lib_state_restored = false;
-    ABT_pool *                   pool_ptr;
     async_task_t *               task = (async_task_t *)foo;
     async_dataset_create_args_t *args = (async_dataset_create_args_t *)(task->args);
 
@@ -7719,8 +7143,6 @@ async_dataset_create_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -7830,18 +7252,10 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -7882,7 +7296,6 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
-    async_obj->pool_ptr       = &aid->pool;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -7933,7 +7346,7 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -7947,7 +7360,7 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
     if (H5VLretrieve_lib_state(&async_task->h5_state) < 0) {
         /* fprintf(fout_g,"  [ASYNC VOL ERROR] %s H5VLretrieve_lib_state failed\n", __func__); */
         H5VL_async_free_obj(async_obj, __func__);
-        free_async_task(async_task, __func__);
+        release_async_task(async_task, __func__);
         async_obj = NULL;
         goto error;
     }
@@ -7991,7 +7404,6 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -8017,8 +7429,7 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -8059,7 +7470,6 @@ async_dataset_open_fn(void *foo)
     int                        attempt_count         = 0;
     int                        is_lock               = 0;
     hbool_t                    is_lib_state_restored = false;
-    ABT_pool *                 pool_ptr;
     async_task_t *             task = (async_task_t *)foo;
     async_dataset_open_args_t *args = (async_dataset_open_args_t *)(task->args);
 
@@ -8073,8 +7483,6 @@ async_dataset_open_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -8176,18 +7584,10 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -8228,7 +7628,6 @@ async_dataset_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
-    async_obj->pool_ptr       = &aid->pool;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -8263,7 +7662,7 @@ async_dataset_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -8310,7 +7709,6 @@ async_dataset_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -8336,8 +7734,7 @@ async_dataset_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -8378,7 +7775,6 @@ async_dataset_read_fn(void *foo)
     int                        attempt_count         = 0;
     int                        is_lock               = 0;
     hbool_t                    is_lib_state_restored = false;
-    ABT_pool *                 pool_ptr;
     async_task_t *             task = (async_task_t *)foo;
     async_dataset_read_args_t *args = (async_dataset_read_args_t *)(task->args);
     herr_t                     status;
@@ -8393,8 +7789,6 @@ async_dataset_read_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -8518,20 +7912,12 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     func_log(__func__, "release global lock");
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -8620,7 +8006,7 @@ async_dataset_read(async_instance_t *aid, size_t count, H5VL_async_t **parent_ob
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj[0]->file_async_obj;
         *req                    = (void *)new_req;
@@ -8667,7 +8053,6 @@ async_dataset_read(async_instance_t *aid, size_t count, H5VL_async_t **parent_ob
     }
 
     parent_obj[0]->task_cnt++;
-    parent_obj[0]->pool_ptr = &aid->pool;
 
 #ifdef MPI_VERSION
     H5Pget_dxpl_mpio(plist_id, &xfer_mode);
@@ -8702,8 +8087,7 @@ async_dataset_read(async_instance_t *aid, size_t count, H5VL_async_t **parent_ob
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     if (is_blocking) {
@@ -8929,7 +8313,6 @@ async_dataset_write_fn(void *foo)
     int                         attempt_count = 0;
     int                         is_lock = 0, count = 0;
     hbool_t                     is_lib_state_restored = false;
-    ABT_pool *                  pool_ptr;
     async_task_t *              task = (async_task_t *)foo;
     async_dataset_write_args_t *args = (async_dataset_write_args_t *)(task->args);
     herr_t                      status;
@@ -8944,8 +8327,6 @@ async_dataset_write_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -9074,19 +8455,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 
 #ifdef ENABLE_WRITE_MEMCPY
     if (args->free_buf && args->buf) {
@@ -9262,7 +8635,7 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj[0]->file_async_obj;
         *req                    = (void *)new_req;
@@ -9308,7 +8681,6 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
     }
 
     parent_obj[0]->task_cnt++;
-    parent_obj[0]->pool_ptr = &aid->pool;
 
     // A write can block even with a request when the copy budget is exhausted.
     // Let predecessor tasks dispatch queued work while the caller waits.
@@ -9349,8 +8721,7 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     if (is_blocking) {
@@ -9591,7 +8962,6 @@ async_dataset_get_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    ABT_pool *                pool_ptr;
     async_task_t *            task = (async_task_t *)foo;
     async_dataset_get_args_t *args = (async_dataset_get_args_t *)(task->args);
     herr_t                    status;
@@ -9606,8 +8976,6 @@ async_dataset_get_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -9699,19 +9067,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -9773,7 +9133,7 @@ async_dataset_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -9817,7 +9177,6 @@ async_dataset_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -9843,8 +9202,7 @@ async_dataset_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -9885,7 +9243,6 @@ async_dataset_specific_fn(void *foo)
     int                            attempt_count         = 0;
     int                            is_lock               = 0;
     hbool_t                        is_lib_state_restored = false;
-    ABT_pool *                     pool_ptr;
     async_task_t *                 task = (async_task_t *)foo;
     async_dataset_specific_args_t *args = (async_dataset_specific_args_t *)(task->args);
     herr_t                         status;
@@ -9900,8 +9257,6 @@ async_dataset_specific_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -9993,19 +9348,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -10063,7 +9410,7 @@ async_dataset_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *p
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -10107,7 +9454,6 @@ async_dataset_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *p
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -10133,8 +9479,7 @@ async_dataset_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *p
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -10175,7 +9520,6 @@ async_dataset_optional_fn(void *foo)
     int                            attempt_count         = 0;
     int                            is_lock               = 0;
     hbool_t                        is_lib_state_restored = false;
-    ABT_pool *                     pool_ptr;
     async_task_t *                 task = (async_task_t *)foo;
     async_dataset_optional_args_t *args = (async_dataset_optional_args_t *)(task->args);
     herr_t                         status;
@@ -10190,8 +9534,6 @@ async_dataset_optional_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -10283,19 +9625,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -10348,7 +9682,7 @@ async_dataset_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *p
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -10392,7 +9726,6 @@ async_dataset_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *p
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -10418,8 +9751,7 @@ async_dataset_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *p
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -10460,7 +9792,6 @@ async_dataset_close_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    ABT_pool *                  pool_ptr;
     async_task_t *              task = (async_task_t *)foo;
     async_dataset_close_args_t *args = (async_dataset_close_args_t *)(task->args);
     herr_t                      status;
@@ -10475,8 +9806,6 @@ async_dataset_close_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -10567,20 +9896,12 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
 
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -10637,7 +9958,7 @@ async_dataset_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -10681,7 +10002,6 @@ async_dataset_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -10709,14 +10029,12 @@ async_dataset_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
         aid->start_abt_push = true;
     }
     else {
         if (aid->ex_dclose) {
-            if (get_n_running_task_in_queue(async_task, __func__) == 0)
-                push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
             aid->start_abt_push = true;
         }
     }
@@ -10759,7 +10077,6 @@ async_datatype_commit_fn(void *foo)
     int                           attempt_count         = 0;
     int                           is_lock               = 0;
     hbool_t                       is_lib_state_restored = false;
-    ABT_pool *                    pool_ptr;
     async_task_t *                task = (async_task_t *)foo;
     async_datatype_commit_args_t *args = (async_datatype_commit_args_t *)(task->args);
     void *                        under_obj;
@@ -10774,8 +10091,6 @@ async_datatype_commit_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -10880,19 +10195,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -10933,7 +10240,6 @@ async_datatype_commit(async_instance_t *aid, H5VL_async_t *parent_obj, const H5V
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
-    async_obj->pool_ptr       = &aid->pool;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -10976,7 +10282,7 @@ async_datatype_commit(async_instance_t *aid, H5VL_async_t *parent_obj, const H5V
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -11023,7 +10329,6 @@ async_datatype_commit(async_instance_t *aid, H5VL_async_t *parent_obj, const H5V
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -11049,8 +10354,7 @@ async_datatype_commit(async_instance_t *aid, H5VL_async_t *parent_obj, const H5V
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -11092,7 +10396,6 @@ async_datatype_open_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    ABT_pool *                  pool_ptr;
     async_task_t *              task = (async_task_t *)foo;
     async_datatype_open_args_t *args = (async_datatype_open_args_t *)(task->args);
 
@@ -11106,8 +10409,6 @@ async_datatype_open_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -11208,19 +10509,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -11260,7 +10553,6 @@ async_datatype_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
-    async_obj->pool_ptr       = &aid->pool;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -11295,7 +10587,7 @@ async_datatype_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -11342,7 +10634,6 @@ async_datatype_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -11368,8 +10659,7 @@ async_datatype_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -11410,7 +10700,6 @@ async_datatype_get_fn(void *foo)
     int                        attempt_count         = 0;
     int                        is_lock               = 0;
     hbool_t                    is_lib_state_restored = false;
-    ABT_pool *                 pool_ptr;
     async_task_t *             task = (async_task_t *)foo;
     async_datatype_get_args_t *args = (async_datatype_get_args_t *)(task->args);
     herr_t                     status;
@@ -11425,8 +10714,6 @@ async_datatype_get_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -11518,19 +10805,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -11586,7 +10865,7 @@ async_datatype_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -11630,7 +10909,6 @@ async_datatype_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -11656,8 +10934,7 @@ async_datatype_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -11699,7 +10976,6 @@ async_datatype_specific_fn(void *foo)
     int                             attempt_count         = 0;
     int                             is_lock               = 0;
     hbool_t                         is_lib_state_restored = false;
-    ABT_pool *                      pool_ptr;
     async_task_t *                  task = (async_task_t *)foo;
     async_datatype_specific_args_t *args = (async_datatype_specific_args_t *)(task->args);
     herr_t                          status;
@@ -11714,8 +10990,6 @@ async_datatype_specific_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -11807,19 +11081,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -11873,7 +11139,7 @@ async_datatype_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -11917,7 +11183,6 @@ async_datatype_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -11943,8 +11208,7 @@ async_datatype_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -11985,7 +11249,6 @@ async_datatype_optional_fn(void *foo)
     int                             attempt_count         = 0;
     int                             is_lock               = 0;
     hbool_t                         is_lib_state_restored = false;
-    ABT_pool *                      pool_ptr;
     async_task_t *                  task = (async_task_t *)foo;
     async_datatype_optional_args_t *args = (async_datatype_optional_args_t *)(task->args);
     herr_t                          status;
@@ -12000,8 +11263,6 @@ async_datatype_optional_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -12093,19 +11354,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -12159,7 +11412,7 @@ async_datatype_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -12203,7 +11456,6 @@ async_datatype_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -12229,8 +11481,7 @@ async_datatype_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -12271,7 +11522,6 @@ async_datatype_close_fn(void *foo)
     int                          attempt_count         = 0;
     int                          is_lock               = 0;
     hbool_t                      is_lib_state_restored = false;
-    ABT_pool *                   pool_ptr;
     async_task_t *               task = (async_task_t *)foo;
     async_datatype_close_args_t *args = (async_datatype_close_args_t *)(task->args);
     herr_t                       status;
@@ -12286,8 +11536,6 @@ async_datatype_close_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -12378,19 +11626,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -12442,7 +11682,7 @@ async_datatype_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -12486,7 +11726,6 @@ async_datatype_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -12512,13 +11751,11 @@ async_datatype_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     else {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     aid->start_abt_push = true;
@@ -12561,7 +11798,6 @@ async_file_create_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    ABT_pool *                pool_ptr;
     H5VL_async_info_t *       info = NULL;
     async_task_t *            task = (async_task_t *)foo;
     async_file_create_args_t *args = (async_file_create_args_t *)(task->args);
@@ -12579,8 +11815,6 @@ async_file_create_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -12700,19 +11934,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -12759,7 +11985,6 @@ async_file_create(async_instance_t *aid, const char *name, unsigned flags, hid_t
         goto error;
     }
     async_obj->file_async_obj = async_obj;
-    async_obj->pool_ptr       = &aid->pool;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -12789,7 +12014,7 @@ async_file_create(async_instance_t *aid, const char *name, unsigned flags, hid_t
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task        = async_task;
+        set_request_task(new_req, async_task);
         new_req->file_async_obj = async_obj;
         *req                    = (void *)new_req;
     }
@@ -12804,7 +12029,7 @@ async_file_create(async_instance_t *aid, const char *name, unsigned flags, hid_t
     if (H5VLretrieve_lib_state(&async_task->h5_state) < 0) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5VLretrieve_lib_state failed\n", __func__);
         H5VL_async_free_obj(async_obj, __func__);
-        free_async_task(async_task, __func__);
+        release_async_task(async_task, __func__);
         async_obj = NULL;
         goto error;
     }
@@ -12830,7 +12055,6 @@ async_file_create(async_instance_t *aid, const char *name, unsigned flags, hid_t
     async_obj->under_vol_id = async_task->under_vol_id;
 
     async_obj->task_cnt++;
-    async_obj->pool_ptr = &aid->pool;
 #ifdef MPI_VERSION
     H5Pget_coll_metadata_write(fapl_id, &async_obj->is_col_meta);
 #endif
@@ -12842,8 +12066,7 @@ async_file_create(async_instance_t *aid, const char *name, unsigned flags, hid_t
     lock_self = false;
 
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -12884,7 +12107,6 @@ async_file_open_fn(void *foo)
     int                     attempt_count         = 0;
     int                     is_lock               = 0;
     hbool_t                 is_lib_state_restored = false;
-    ABT_pool *              pool_ptr;
     H5VL_async_info_t *     info = NULL;
     async_task_t *          task = (async_task_t *)foo;
     async_file_open_args_t *args = (async_file_open_args_t *)(task->args);
@@ -12902,8 +12124,6 @@ async_file_open_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -13025,17 +12245,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -13076,7 +12290,6 @@ async_file_open(task_type_t qtype, async_instance_t *aid, const char *name, unsi
         goto error;
     }
     async_obj->file_async_obj = async_obj;
-    async_obj->pool_ptr       = &aid->pool;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -13103,7 +12316,7 @@ async_file_open(task_type_t qtype, async_instance_t *aid, const char *name, unsi
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task        = async_task;
+        set_request_task(new_req, async_task);
         new_req->file_async_obj = async_obj;
         *req                    = (void *)new_req;
     }
@@ -13141,7 +12354,6 @@ async_file_open(task_type_t qtype, async_instance_t *aid, const char *name, unsi
     async_obj->under_vol_id = async_task->under_vol_id;
 
     async_obj->task_cnt++;
-    async_obj->pool_ptr = &aid->pool;
 #ifdef MPI_VERSION
     H5Pget_coll_metadata_write(fapl_id, &async_obj->is_col_meta);
 #endif
@@ -13156,8 +12368,7 @@ async_file_open(task_type_t qtype, async_instance_t *aid, const char *name, unsi
     lock_self = false;
 
     if (is_blocking == 0 && aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -13197,7 +12408,6 @@ async_file_get_fn(void *foo)
     int                    attempt_count         = 0;
     int                    is_lock               = 0;
     hbool_t                is_lib_state_restored = false;
-    ABT_pool *             pool_ptr;
     async_task_t *         task = (async_task_t *)foo;
     async_file_get_args_t *args = (async_file_get_args_t *)(task->args);
     herr_t                 status;
@@ -13212,8 +12422,6 @@ async_file_get_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -13305,19 +12513,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -13373,7 +12573,7 @@ async_file_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_ob
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -13417,7 +12617,6 @@ async_file_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_ob
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -13443,8 +12642,7 @@ async_file_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_ob
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -13485,7 +12683,6 @@ async_file_specific_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    ABT_pool *                  pool_ptr;
     async_task_t *              task = (async_task_t *)foo;
     async_file_specific_args_t *args = (async_file_specific_args_t *)(task->args);
     herr_t                      status;
@@ -13500,8 +12697,6 @@ async_file_specific_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -13593,19 +12788,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -13658,7 +12845,7 @@ async_file_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -13707,7 +12894,6 @@ async_file_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -13740,8 +12926,7 @@ async_file_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -13782,7 +12967,6 @@ async_file_optional_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    ABT_pool *                  pool_ptr;
     async_task_t *              task = (async_task_t *)foo;
     async_file_optional_args_t *args = (async_file_optional_args_t *)(task->args);
     herr_t                      status;
@@ -13797,8 +12981,6 @@ async_file_optional_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -13890,12 +13072,6 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
@@ -13903,13 +13079,6 @@ done:
 
     func_log_int1(__func__, "released global lock, count", (int)mutex_count);
 
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push) {
-        func_log_int1(__func__, "will push task to abt, push", async_instance_g->start_abt_push);
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
-    }
-    else {
-        func_log_int1(__func__, "will not push task to abt, push", async_instance_g->start_abt_push);
-    }
 
 #ifdef ENABLE_TIMING
     task->end_time = clock();
@@ -13963,7 +13132,7 @@ async_file_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -14007,7 +13176,6 @@ async_file_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -14034,8 +13202,7 @@ async_file_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     lock_parent = false;
 
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -14076,7 +13243,6 @@ async_file_close_fn(void *foo)
     int                      attempt_count         = 0;
     int                      is_lock               = 0;
     hbool_t                  is_lib_state_restored = false;
-    ABT_pool *               pool_ptr;
     async_task_t *           task = (async_task_t *)foo;
     async_file_close_args_t *args = (async_file_close_args_t *)(task->args);
     herr_t                   status;
@@ -14091,8 +13257,6 @@ async_file_close_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -14195,14 +13359,6 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 
     // Free all the resources allocated for this file, e.g. tasks
     free_file_async_resources_fn(task->async_obj, __func__);
@@ -14274,7 +13430,7 @@ async_file_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task        = async_task;
+        set_request_task(new_req, async_task);
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
     }
@@ -14328,7 +13484,6 @@ async_file_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr   = &aid->pool;
     parent_obj->close_task = async_task;
 
     /* Check if its parent has valid object */
@@ -14358,14 +13513,12 @@ async_file_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
 
     if (aid->ex_delay == false && !async_instance_g->pause) {
         aid->start_abt_push = true;
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
     else {
         if (aid->ex_fclose) {
             aid->start_abt_push = true;
-            if (get_n_running_task_in_queue(async_task, __func__) == 0)
-                push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
         }
     }
 
@@ -14407,7 +13560,6 @@ async_group_create_fn(void *foo)
     int                        attempt_count         = 0;
     int                        is_lock               = 0;
     hbool_t                    is_lib_state_restored = false;
-    ABT_pool *                 pool_ptr;
     async_task_t *             task = (async_task_t *)foo;
     async_group_create_args_t *args = (async_group_create_args_t *)(task->args);
 
@@ -14421,8 +13573,6 @@ async_group_create_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -14528,19 +13678,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -14580,7 +13722,6 @@ async_group_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_l
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
-    async_obj->pool_ptr       = &aid->pool;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -14621,7 +13762,7 @@ async_group_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_l
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -14636,7 +13777,7 @@ async_group_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_l
         /* fprintf(fout_g,"  [ASYNC VOL ERROR] %s H5VLretrieve_lib_state failed\n", __func__); */
         H5VLfree_lib_state(async_task->h5_state);
         H5VL_async_free_obj(async_obj, __func__);
-        free_async_task(async_task, __func__);
+        release_async_task(async_task, __func__);
         async_task = NULL;
         async_obj  = NULL;
         goto error;
@@ -14673,7 +13814,6 @@ async_group_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_l
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -14699,8 +13839,7 @@ async_group_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_l
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -14744,7 +13883,6 @@ async_group_open_fn(void *foo)
     int                      attempt_count         = 0;
     int                      is_lock               = 0;
     hbool_t                  is_lib_state_restored = false;
-    ABT_pool *               pool_ptr;
     async_task_t *           task = (async_task_t *)foo;
     async_group_open_args_t *args = (async_group_open_args_t *)(task->args);
 
@@ -14758,8 +13896,6 @@ async_group_open_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -14860,19 +13996,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -14912,7 +14040,6 @@ async_group_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
-    async_obj->pool_ptr       = &aid->pool;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -14947,7 +14074,7 @@ async_group_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -14994,7 +14121,6 @@ async_group_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -15020,8 +14146,7 @@ async_group_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -15062,7 +14187,6 @@ async_group_get_fn(void *foo)
     int                     attempt_count         = 0;
     int                     is_lock               = 0;
     hbool_t                 is_lib_state_restored = false;
-    ABT_pool *              pool_ptr;
     async_task_t *          task = (async_task_t *)foo;
     async_group_get_args_t *args = (async_group_get_args_t *)(task->args);
     herr_t                  status;
@@ -15077,8 +14201,6 @@ async_group_get_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -15170,19 +14292,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -15243,7 +14357,7 @@ async_group_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_o
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -15287,7 +14401,6 @@ async_group_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_o
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -15313,8 +14426,7 @@ async_group_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_o
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -15355,7 +14467,6 @@ async_group_specific_fn(void *foo)
     int                          attempt_count         = 0;
     int                          is_lock               = 0;
     hbool_t                      is_lib_state_restored = false;
-    ABT_pool *                   pool_ptr;
     async_task_t *               task = (async_task_t *)foo;
     async_group_specific_args_t *args = (async_group_specific_args_t *)(task->args);
     herr_t                       status;
@@ -15370,8 +14481,6 @@ async_group_specific_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -15463,19 +14572,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -15528,7 +14629,7 @@ async_group_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -15572,7 +14673,6 @@ async_group_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -15598,8 +14698,7 @@ async_group_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -15640,7 +14739,6 @@ async_group_optional_fn(void *foo)
     int                          attempt_count         = 0;
     int                          is_lock               = 0;
     hbool_t                      is_lib_state_restored = false;
-    ABT_pool *                   pool_ptr;
     async_task_t *               task = (async_task_t *)foo;
     async_group_optional_args_t *args = (async_group_optional_args_t *)(task->args);
     herr_t                       status;
@@ -15655,8 +14753,6 @@ async_group_optional_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -15748,19 +14844,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -15813,7 +14901,7 @@ async_group_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -15857,7 +14945,6 @@ async_group_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -15883,8 +14970,7 @@ async_group_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -15925,7 +15011,6 @@ async_group_close_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    ABT_pool *                pool_ptr;
     async_task_t *            task = (async_task_t *)foo;
     async_group_close_args_t *args = (async_group_close_args_t *)(task->args);
     herr_t                    status;
@@ -15940,8 +15025,6 @@ async_group_close_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -16036,19 +15119,11 @@ done:
         }
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -16100,7 +15175,7 @@ async_group_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -16146,7 +15221,6 @@ async_group_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
         }
 
         parent_obj->task_cnt++;
-        parent_obj->pool_ptr = &aid->pool;
         /* Check if its parent has valid object */
         if (NULL == parent_obj->under_object) {
             if (NULL != parent_obj->create_task) {
@@ -16179,14 +15253,12 @@ async_group_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
     }
 
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
         aid->start_abt_push = true;
     }
     else {
         if (aid->ex_gclose) {
-            if (get_n_running_task_in_queue(async_task, __func__) == 0)
-                push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
             aid->start_abt_push = true;
         }
     }
@@ -16232,7 +15304,6 @@ async_link_create_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    ABT_pool *                pool_ptr;
     async_task_t *            task = (async_task_t *)foo;
     async_link_create_args_t *args = (async_link_create_args_t *)(task->args);
     herr_t                    status;
@@ -16247,8 +15318,6 @@ async_link_create_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -16349,19 +15418,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -16409,7 +15470,6 @@ async_link_create(task_type_t qtype, async_instance_t *aid, H5VL_link_create_arg
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
-    async_obj->pool_ptr       = &aid->pool;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -16445,7 +15505,7 @@ async_link_create(task_type_t qtype, async_instance_t *aid, H5VL_link_create_arg
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -16492,7 +15552,6 @@ async_link_create(task_type_t qtype, async_instance_t *aid, H5VL_link_create_arg
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -16518,8 +15577,7 @@ async_link_create(task_type_t qtype, async_instance_t *aid, H5VL_link_create_arg
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -16560,7 +15618,6 @@ async_link_copy_fn(void *foo)
     int                     attempt_count         = 0;
     int                     is_lock               = 0;
     hbool_t                 is_lib_state_restored = false;
-    ABT_pool *              pool_ptr;
     async_task_t *          task = (async_task_t *)foo;
     async_link_copy_args_t *args = (async_link_copy_args_t *)(task->args);
     herr_t                  status;
@@ -16582,8 +15639,6 @@ async_link_copy_fn(void *foo)
         goto done;
 
     func_log_int1(__func__, "global lock acquired, mutex_count", mutex_count);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     /* Update the dependent parent object if it is NULL */
     /* if (NULL == args->src_obj) { */
@@ -16673,19 +15728,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -16767,7 +15814,7 @@ async_link_copy(async_instance_t *aid, H5VL_async_t *parent_obj1, const H5VL_loc
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -16811,7 +15858,6 @@ async_link_copy(async_instance_t *aid, H5VL_async_t *parent_obj1, const H5VL_loc
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -16837,8 +15883,7 @@ async_link_copy(async_instance_t *aid, H5VL_async_t *parent_obj1, const H5VL_loc
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -16879,7 +15924,6 @@ async_link_move_fn(void *foo)
     int                     attempt_count         = 0;
     int                     is_lock               = 0;
     hbool_t                 is_lib_state_restored = false;
-    ABT_pool *              pool_ptr;
     async_task_t *          task = (async_task_t *)foo;
     async_link_move_args_t *args = (async_link_move_args_t *)(task->args);
     herr_t                  status;
@@ -16894,8 +15938,6 @@ async_link_move_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -16994,19 +16036,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -17089,7 +16123,7 @@ async_link_move(async_instance_t *aid, H5VL_async_t *parent_obj1, const H5VL_loc
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -17133,7 +16167,6 @@ async_link_move(async_instance_t *aid, H5VL_async_t *parent_obj1, const H5VL_loc
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -17159,8 +16192,7 @@ async_link_move(async_instance_t *aid, H5VL_async_t *parent_obj1, const H5VL_loc
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -17201,7 +16233,6 @@ async_link_get_fn(void *foo)
     int                    attempt_count         = 0;
     int                    is_lock               = 0;
     hbool_t                is_lib_state_restored = false;
-    ABT_pool *             pool_ptr;
     async_task_t *         task = (async_task_t *)foo;
     async_link_get_args_t *args = (async_link_get_args_t *)(task->args);
     herr_t                 status;
@@ -17216,8 +16247,6 @@ async_link_get_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -17311,19 +16340,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -17386,7 +16407,7 @@ async_link_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_ob
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -17430,7 +16451,6 @@ async_link_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_ob
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -17456,8 +16476,7 @@ async_link_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_ob
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -17498,7 +16517,6 @@ async_link_specific_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    ABT_pool *                  pool_ptr;
     async_task_t *              task = (async_task_t *)foo;
     async_link_specific_args_t *args = (async_link_specific_args_t *)(task->args);
     herr_t                      status;
@@ -17513,8 +16531,6 @@ async_link_specific_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -17611,19 +16627,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -17687,7 +16695,7 @@ async_link_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -17731,7 +16739,6 @@ async_link_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -17757,8 +16764,7 @@ async_link_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -17799,7 +16805,6 @@ async_link_optional_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    ABT_pool *                  pool_ptr;
     async_task_t *              task = (async_task_t *)foo;
     async_link_optional_args_t *args = (async_link_optional_args_t *)(task->args);
     herr_t                      status;
@@ -17814,8 +16819,6 @@ async_link_optional_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -17909,19 +16912,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -17985,7 +16980,7 @@ async_link_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -18029,7 +17024,6 @@ async_link_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -18055,8 +17049,7 @@ async_link_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -18097,7 +17090,6 @@ async_object_open_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    ABT_pool *                pool_ptr;
     async_task_t *            task = (async_task_t *)foo;
     async_object_open_args_t *args = (async_object_open_args_t *)(task->args);
     void *                    obj;
@@ -18112,8 +17104,6 @@ async_object_open_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -18210,19 +17200,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -18267,7 +17249,6 @@ async_object_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
-    async_obj->pool_ptr       = &aid->pool;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -18299,7 +17280,7 @@ async_object_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -18346,7 +17327,6 @@ async_object_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -18372,8 +17352,7 @@ async_object_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -18414,7 +17393,6 @@ async_object_copy_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    ABT_pool *                pool_ptr;
     async_task_t *            task = (async_task_t *)foo;
     async_object_copy_args_t *args = (async_object_copy_args_t *)(task->args);
     herr_t                    status;
@@ -18436,8 +17414,6 @@ async_object_copy_fn(void *foo)
         goto done;
 
     func_log_int1(__func__, "global lock acquired, mutex_count", mutex_count);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     /* Update the dependent parent object if it is NULL */
     /* if (NULL == args->src_obj) { */
@@ -18535,19 +17511,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -18625,7 +17593,7 @@ async_object_copy(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -18669,7 +17637,6 @@ async_object_copy(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -18695,8 +17662,7 @@ async_object_copy(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -18737,7 +17703,6 @@ async_object_get_fn(void *foo)
     int                      attempt_count         = 0;
     int                      is_lock               = 0;
     hbool_t                  is_lib_state_restored = false;
-    ABT_pool *               pool_ptr;
     async_task_t *           task = (async_task_t *)foo;
     async_object_get_args_t *args = (async_object_get_args_t *)(task->args);
     herr_t                   status;
@@ -18752,8 +17717,6 @@ async_object_get_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -18850,19 +17813,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -18926,7 +17881,7 @@ async_object_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -18970,7 +17925,6 @@ async_object_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     /* if (NULL == parent_obj->obj) { */
     /*     if (NULL != parent_obj->create_task) { */
@@ -18996,8 +17950,7 @@ async_object_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -19038,7 +17991,6 @@ async_object_specific_fn(void *foo)
     int                           attempt_count         = 0;
     int                           is_lock               = 0;
     hbool_t                       is_lib_state_restored = false;
-    ABT_pool *                    pool_ptr;
     async_task_t *                task = (async_task_t *)foo;
     async_object_specific_args_t *args = (async_object_specific_args_t *)(task->args);
     herr_t                        status;
@@ -19053,8 +18005,6 @@ async_object_specific_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -19150,19 +18100,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -19232,7 +18174,7 @@ async_object_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pa
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -19276,7 +18218,6 @@ async_object_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pa
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -19302,8 +18243,7 @@ async_object_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pa
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -19344,7 +18284,6 @@ async_object_optional_fn(void *foo)
     int                           attempt_count         = 0;
     int                           is_lock               = 0;
     hbool_t                       is_lib_state_restored = false;
-    ABT_pool *                    pool_ptr;
     async_task_t *                task = (async_task_t *)foo;
     async_object_optional_args_t *args = (async_object_optional_args_t *)(task->args);
     herr_t                        status;
@@ -19359,8 +18298,6 @@ async_object_optional_fn(void *foo)
     assert(task);
     assert(task->async_obj);
     assert(task->async_obj->magic == ASYNC_MAGIC);
-
-    pool_ptr = task->async_obj->pool_ptr;
 
     func_log(__func__, "trying to acquire global lock");
 
@@ -19454,19 +18391,11 @@ done:
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
 
-    ABT_eventual_set(task->eventual, NULL, 0);
-    task->in_abt_pool = 0;
-    task->is_done     = 1;
-
-    /* remove_task_from_queue(task, __func__); */
-
     func_log(__func__, "release global lock");
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-    if (async_instance_g && NULL != async_instance_g->qhead.queue && async_instance_g->start_abt_push)
-        push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
 #ifdef ENABLE_TIMING
     task->end_time = clock();
 #endif
@@ -19530,7 +18459,7 @@ async_object_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pa
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
-        new_req->my_task = async_task;
+        set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj->file_async_obj;
         *req                    = (void *)new_req;
@@ -19574,7 +18503,6 @@ async_object_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pa
     }
 
     parent_obj->task_cnt++;
-    parent_obj->pool_ptr = &aid->pool;
     /* Check if its parent has valid object */
     if (NULL == parent_obj->under_object) {
         if (NULL != parent_obj->create_task) {
@@ -19600,8 +18528,7 @@ async_object_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pa
     }
     lock_parent = false;
     if (aid->ex_delay == false && !async_instance_g->pause) {
-        if (get_n_running_task_in_queue(async_task, __func__) == 0)
-            push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
+        push_task_to_abt_pool(&aid->qhead, aid->pool, __func__);
     }
 
     /* Wait if blocking is needed */
@@ -19709,6 +18636,8 @@ H5VL_async_free_obj(H5VL_async_t *obj, const char *call_func)
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s ABT_mutex_free called by %s\n", __func__, call_func);
 
     /* memset(obj, 0, sizeof(H5VL_async_t)); */
+    if (obj->my_task)
+        release_async_task(obj->my_task, call_func);
     free(obj);
 
     func_leave(__func__);
@@ -21970,8 +20899,7 @@ H5VL_async_group_close(void *grp, hid_t dxpl_id, void **req)
     H5VL_async_t *o = (H5VL_async_t *)grp;
     herr_t        ret_value;
     hbool_t       is_term;
-    task_type_t   qtype  = REGULAR;
-    ABT_unit_id   abt_id = 0;
+    task_type_t   qtype = REGULAR;
 
 #ifdef ENABLE_ASYNC_LOGGING
     printf("------- ASYNC VOL H5Gclose\n");
@@ -21979,11 +20907,8 @@ H5VL_async_group_close(void *grp, hid_t dxpl_id, void **req)
     H5VL_async_dxpl_set_disable_implicit(dxpl_id);
     H5VL_async_dxpl_set_pause(dxpl_id);
 
-    // Check if close comes from the background thread, if so, run in that (async) thread directly
-    if (ABT_SUCCESS != ABT_self_get_thread_id(&abt_id))
-        fprintf(fout_g, "  [ASYNC VOL ERROR] with ABT_self_get_thread_id\n");
-
-    if (H5VL_async_is_implicit_disabled(GROUP_OP, __func__) || abt_id > 0) {
+    // Native iteration can close a temporary group on the active worker.
+    if (H5VL_async_is_implicit_disabled(GROUP_OP, __func__) || async_queue_is_worker()) {
         ret_value = H5VLgroup_close(o->under_object, o->under_vol_id, dxpl_id, req);
 
         /* Check for async request */
@@ -22690,11 +21615,9 @@ H5VL_async_request_wait(void *obj, uint64_t timeout, H5VL_request_status_t *stat
     double           elapsed, trigger;
     H5VL_async_t *   request;
     async_task_t *   task;
-    ABT_thread_state state;
     hbool_t          acquired    = true;
     unsigned int     mutex_count = 0;
     hbool_t          tmp         = async_instance_g->start_abt_push;
-    ABT_pool *       pool_ptr    = NULL;
     int              tmp_cnt     = 0;
 
     assert(obj);
@@ -22713,13 +21636,13 @@ H5VL_async_request_wait(void *obj, uint64_t timeout, H5VL_request_status_t *stat
         *status = H5VL_REQUEST_STATUS_FAIL;
         return -1;
     }
-    else if (task->magic != TASK_MAGIC) {
-        // Task already completed and freed
-        *status = H5VL_REQUEST_STATUS_SUCCEED;
-        return ret_value;
+    if (task->is_done || timeout == H5ES_WAIT_FOREVER) {
+        *status = block_and_wait_task(task, __func__) < 0 ? H5VL_REQUEST_STATUS_FAIL
+                                                         : H5VL_REQUEST_STATUS_SUCCEED;
+        return 0;
     }
 
-    if (timeout > 0 && task->is_done == 0) {
+    if (timeout > 0) {
         func_log(__func__, "release global lock");
         if (H5TSmutex_release(&mutex_count) < 0)
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with H5TSmutex_release\n", __func__);
@@ -22733,24 +21656,7 @@ H5VL_async_request_wait(void *obj, uint64_t timeout, H5VL_request_status_t *stat
 
         async_instance_g->start_abt_push = true;
 
-        // There is a chance that the background task is finishing up, so check it twice
-        int attempt = 2;
-        if (task->async_obj)
-            pool_ptr = task->async_obj->pool_ptr;
-        while (attempt--) {
-            if (task->async_obj && get_n_running_task_in_queue_obj(task->async_obj, __func__) == 0 &&
-                async_instance_g->qhead.queue && pool_ptr) {
-                push_task_to_abt_pool(&async_instance_g->qhead, *pool_ptr, __func__);
-
-#ifdef ENABLE_DBG_MSG
-                if ((async_instance_g &&
-                     (async_instance_g->mpi_rank == ASYNC_DBG_MSG_RANK || -1 == ASYNC_DBG_MSG_RANK)))
-                    fprintf(fout_g, "  [ASYNC VOL DBG] %s, will push a task\n", __func__);
-#endif
-                break;
-            }
-            usleep(1000);
-        }
+        push_task_to_abt_pool(&async_instance_g->qhead, async_instance_g->pool, __func__);
     }
     else if (timeout == 0) {
         // timeout 0, start push all tasks in queue
@@ -22766,8 +21672,7 @@ H5VL_async_request_wait(void *obj, uint64_t timeout, H5VL_request_status_t *stat
         async_instance_g->start_abt_push = true;
 
         func_log(__func__, "0 timeout, start push");
-        if (async_instance_g && NULL != async_instance_g->qhead.queue)
-            push_task_to_abt_pool(&async_instance_g->qhead, async_instance_g->pool, __func__);
+        push_task_to_abt_pool(&async_instance_g->qhead, async_instance_g->pool, __func__);
 
         *status = H5VL_REQUEST_STATUS_IN_PROGRESS;
         goto done;
@@ -22777,32 +21682,12 @@ H5VL_async_request_wait(void *obj, uint64_t timeout, H5VL_request_status_t *stat
     start_time = clock();
 
     do {
-        if (task->is_done == 1 || task->magic != TASK_MAGIC) {
-            if (task->err_stack)
+        if (task->is_done) {
+            if (task->err_stack || task->dispatch_failed)
                 *status = H5VL_REQUEST_STATUS_FAIL;
             else
                 *status = H5VL_REQUEST_STATUS_SUCCEED;
             goto done;
-        }
-
-        if (timeout == H5ES_WAIT_FOREVER && task->eventual) {
-            ABT_eventual_wait(task->eventual, NULL);
-            *status = H5VL_REQUEST_STATUS_SUCCEED;
-            if (task->err_stack != 0) {
-                *status = H5VL_REQUEST_STATUS_FAIL;
-                goto done;
-            }
-            goto done;
-        }
-        else if (task->abt_thread) {
-            ABT_thread_get_state(task->abt_thread, &state);
-            if (ABT_THREAD_STATE_TERMINATED != state) {
-                *status = H5VL_REQUEST_STATUS_IN_PROGRESS;
-            }
-            if (task->err_stack != 0) {
-                *status = H5VL_REQUEST_STATUS_FAIL;
-                goto done;
-            }
         }
 
         if (timeout > 0)
@@ -23087,12 +21972,18 @@ H5VL_async_request_free(void *obj)
     printf("------- ASYNC VOL REQUEST Free\n");
 #endif
 
-    // Free the file close task that is not previously freed
-    if (o->my_task->func == async_file_close_fn && o->my_task->is_done) {
-        remove_task_from_queue(o->my_task, __func__);
-        free_async_task(o->my_task, __func__);
-        H5VL_async_free_obj(o->file_async_obj, __func__);
+    async_task_t *task = o->my_task;
+
+    if (task) {
+        // A completed file-close task still has its queue reference.
+        if (task->func == async_file_close_fn && task->is_done && !task->dispatch_failed &&
+            remove_task_from_queue(task) == 0) {
+            release_async_task(task, __func__);
+            H5VL_async_free_obj(o->file_async_obj, __func__);
+        }
     }
+    else if (o->under_object && H5VLrequest_free(o->under_object, o->under_vol_id) < 0)
+        return -1;
 
     H5VL_async_free_obj(o, __func__);
 
