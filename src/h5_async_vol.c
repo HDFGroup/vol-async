@@ -185,6 +185,7 @@ typedef struct async_task_t {
 } async_task_t;
 
 typedef struct H5VL_async_t {
+    atomic_uint          ref_count;
     hid_t                under_vol_id;
     void *               under_object;
     int                  magic;
@@ -311,9 +312,9 @@ typedef struct async_attr_optional_args_t {
 } async_attr_optional_args_t;
 
 typedef struct async_attr_close_args_t {
-    void * attr;
-    hid_t  dxpl_id;
-    void **req;
+    void *attr;
+    hid_t dxpl_id;
+    bool  asynchronous;
 } async_attr_close_args_t;
 
 typedef struct async_dataset_create_args_t {
@@ -387,9 +388,9 @@ typedef struct async_dataset_optional_args_t {
 } async_dataset_optional_args_t;
 
 typedef struct async_dataset_close_args_t {
-    void * dset;
-    hid_t  dxpl_id;
-    void **req;
+    void *dset;
+    hid_t dxpl_id;
+    bool  asynchronous;
 } async_dataset_close_args_t;
 
 typedef struct async_datatype_commit_args_t {
@@ -438,9 +439,9 @@ typedef struct async_datatype_optional_args_t {
 } async_datatype_optional_args_t;
 
 typedef struct async_datatype_close_args_t {
-    void * dt;
-    hid_t  dxpl_id;
-    void **req;
+    void *dt;
+    hid_t dxpl_id;
+    bool  asynchronous;
 } async_datatype_close_args_t;
 
 typedef struct async_file_create_args_t {
@@ -483,10 +484,10 @@ typedef struct async_file_optional_args_t {
 } async_file_optional_args_t;
 
 typedef struct async_file_close_args_t {
-    void * file;
-    hid_t  dxpl_id;
-    void **req;
-    bool   is_reopen;
+    void *file;
+    hid_t dxpl_id;
+    bool  asynchronous;
+    bool  is_reopen;
 } async_file_close_args_t;
 
 typedef struct async_group_create_args_t {
@@ -532,9 +533,9 @@ typedef struct async_group_optional_args_t {
 } async_group_optional_args_t;
 
 typedef struct async_group_close_args_t {
-    void * grp;
-    hid_t  dxpl_id;
-    void **req;
+    void *grp;
+    hid_t dxpl_id;
+    bool  asynchronous;
 } async_group_close_args_t;
 
 typedef struct async_link_create_args_t {
@@ -2034,6 +2035,15 @@ create_async_task(void)
     return async_task;
 }
 
+/* Descendants, requests and saved wrap contexts can outlive H5Fclose. */
+static H5VL_async_t *
+retain_async_obj(H5VL_async_t *obj)
+{
+    if (obj)
+        atomic_fetch_add(&obj->ref_count, 1);
+    return obj;
+}
+
 static void
 retain_async_task(async_task_t *task)
 {
@@ -2126,8 +2136,8 @@ static void async_file_close_fn(void *foo);
  *          Free the completed async operations of the file, their async task structure,
  *          mutex and Argobots eventual.
  *
- *          \par Note that the file object itself it not freed here, due to H5ESwait requires it.
- *          It is freed at the request free time later
+ *          The file close releases its wrapper reference. Open children, requests
+ *          and saved wrap contexts retain their own references.
  *
  */
 static void
@@ -3112,6 +3122,15 @@ free_loc_param(H5VL_loc_params_t *loc_params)
     else if (loc_params->type == H5VL_OBJECT_BY_TOKEN) {
         free((void *)loc_params->loc_data.loc_by_token.token);
     }
+}
+
+/* Worker arguments own a heap copy. Embedded location parameters only own
+ * their contents and still use free_loc_param directly. */
+static void
+free_owned_loc_param(H5VL_loc_params_t *loc_params)
+{
+    free_loc_param(loc_params);
+    free(loc_params);
 }
 
 static int
@@ -4904,7 +4923,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free(args->name);
     if (args->type_id > 0)
         H5Tclose(args->type_id);
@@ -4980,7 +4999,7 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
         goto error;
     }
-    async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
     async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
 
@@ -5030,7 +5049,7 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -5055,6 +5074,7 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
     async_task->parent_obj   = parent_obj;
     async_task->name         = strdup(name);
 
+    retain_async_task(async_task);
     async_obj->create_task  = async_task;
     async_obj->under_vol_id = async_task->under_vol_id;
 
@@ -5243,7 +5263,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free(args->name);
     if (args->aapl_id > 0)
         H5Pclose(args->aapl_id);
@@ -5323,7 +5343,7 @@ async_attr_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc_
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
         goto error;
     }
-    async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
     async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
@@ -5362,7 +5382,7 @@ async_attr_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc_
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -5385,6 +5405,7 @@ async_attr_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc_
     if (name)
         async_task->name = strdup(name);
 
+    retain_async_task(async_task);
     async_obj->create_task  = async_task;
     async_obj->under_vol_id = async_task->under_vol_id;
 
@@ -5645,7 +5666,7 @@ async_attr_read(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type_
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -6053,7 +6074,7 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
         if ((new_req = H5VL_async_new_obj(NULL, parent_obj->under_vol_id)) == NULL)
             goto error;
         set_request_task(new_req, async_task);
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
     }
     if (is_blocking)
         aid->start_abt_push = true;
@@ -6315,7 +6336,7 @@ async_attr_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_ob
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -6520,7 +6541,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free_attr_spec_args(&args->args);
     if (args->dxpl_id > 0)
         H5Pclose(args->dxpl_id);
@@ -6607,7 +6628,7 @@ async_attr_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -6878,7 +6899,7 @@ async_attr_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -6988,12 +7009,13 @@ async_attr_close_fn(void *foo)
     hbool_t                  is_lib_state_restored = false;
     async_task_t *           task                  = (async_task_t *)foo;
     async_attr_close_args_t *args                  = (async_attr_close_args_t *)(task->args);
-    herr_t                   status;
+    herr_t                   status                = -1;
 
 #ifdef ENABLE_TIMING
     task->start_time = clock();
 #endif
 
+    bool release_unopened = false;
     func_enter(__func__, NULL);
 
     assert(args);
@@ -7015,7 +7037,10 @@ async_attr_close_fn(void *foo)
         }
         else {
             if (check_parent_task(task->parent_obj) != 0) {
-                task->err_stack = H5Ecreate_stack();
+                /* An accepted async close consumes the wrapper even when its
+                 * create failed and there is no underlying object to close. */
+                release_unopened = args->asynchronous;
+                task->err_stack  = H5Ecreate_stack();
                 H5Eappend_stack(task->err_stack, task->parent_obj->create_task->err_stack, false);
                 H5Epush(task->err_stack, __FILE__, __func__, __LINE__, async_error_class_g, H5E_VOL,
                         H5E_CANTCREATE, "Parent task failed");
@@ -7091,6 +7116,9 @@ done:
     }
 
     func_log(__func__, "release global lock");
+    if (status >= 0 || release_unopened)
+        H5VL_async_free_obj(task->async_obj, __func__);
+
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
@@ -7142,7 +7170,7 @@ async_attr_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
     args->attr = parent_obj->under_object;
     if (dxpl_id > 0)
         args->dxpl_id = H5Pcopy(dxpl_id);
-    args->req = req;
+    args->asynchronous = !is_blocking && req != NULL;
 
     if (req) {
         H5VL_async_t *new_req;
@@ -7152,7 +7180,7 @@ async_attr_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -7361,7 +7389,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free(args->name);
     args->name = NULL;
     if (args->lcpl_id > 0)
@@ -7426,7 +7454,7 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
         goto error;
     }
-    async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
     async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
@@ -7481,7 +7509,7 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -7505,6 +7533,7 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
     async_task->async_obj    = async_obj;
     async_task->parent_obj   = parent_obj;
 
+    retain_async_task(async_task);
     async_obj->create_task  = async_task;
     async_obj->under_vol_id = async_task->under_vol_id;
 
@@ -7694,7 +7723,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free(args->name);
     args->name = NULL;
     if (args->dapl_id > 0)
@@ -7751,7 +7780,7 @@ async_dataset_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
         goto error;
     }
-    async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
     async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
@@ -7790,7 +7819,7 @@ async_dataset_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -7811,6 +7840,7 @@ async_dataset_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
     async_task->async_obj    = async_obj;
     async_task->parent_obj   = parent_obj;
 
+    retain_async_task(async_task);
     async_obj->create_task  = async_task;
     async_obj->under_vol_id = async_task->under_vol_id;
 
@@ -8125,7 +8155,7 @@ async_dataset_read(async_instance_t *aid, size_t count, H5VL_async_t **parent_ob
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj[0]->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj[0]->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -8567,7 +8597,7 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
             goto error;
         }
         set_request_task(new_req, async_task);
-        new_req->file_async_obj = parent_obj[0]->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj[0]->file_async_obj);
     }
 
     // Retrieve current library state
@@ -8847,7 +8877,7 @@ async_dataset_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -9124,7 +9154,7 @@ async_dataset_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *p
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -9396,7 +9426,7 @@ async_dataset_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *p
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -9506,12 +9536,13 @@ async_dataset_close_fn(void *foo)
     hbool_t                     is_lib_state_restored = false;
     async_task_t *              task                  = (async_task_t *)foo;
     async_dataset_close_args_t *args                  = (async_dataset_close_args_t *)(task->args);
-    herr_t                      status;
+    herr_t                      status                = -1;
 
 #ifdef ENABLE_TIMING
     task->start_time = clock();
 #endif
 
+    bool release_unopened = false;
     func_enter(__func__, NULL);
 
     assert(args);
@@ -9533,7 +9564,10 @@ async_dataset_close_fn(void *foo)
         }
         else {
             if (check_parent_task(task->parent_obj) != 0) {
-                task->err_stack = H5Ecreate_stack();
+                /* An accepted async close consumes the wrapper even when its
+                 * create failed and there is no underlying object to close. */
+                release_unopened = args->asynchronous;
+                task->err_stack  = H5Ecreate_stack();
                 H5Eappend_stack(task->err_stack, task->parent_obj->create_task->err_stack, false);
                 H5Epush(task->err_stack, __FILE__, __func__, __LINE__, async_error_class_g, H5E_VOL,
                         H5E_CANTCREATE, "Parent task failed");
@@ -9610,6 +9644,9 @@ done:
 
     func_log(__func__, "release global lock");
 
+    if (status >= 0 || release_unopened)
+        H5VL_async_free_obj(task->async_obj, __func__);
+
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
@@ -9662,7 +9699,7 @@ async_dataset_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     args->dset = parent_obj->under_object;
     if (dxpl_id > 0)
         args->dxpl_id = H5Pcopy(dxpl_id);
-    args->req = req;
+    args->asynchronous = !is_blocking && req != NULL;
 
     if (req) {
         H5VL_async_t *new_req;
@@ -9672,7 +9709,7 @@ async_dataset_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -9886,7 +9923,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free(args->name);
     args->name = NULL;
     if (args->type_id > 0)
@@ -9950,7 +9987,7 @@ async_datatype_commit(async_instance_t *aid, H5VL_async_t *parent_obj, const H5V
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
         goto error;
     }
-    async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
     async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
@@ -9997,7 +10034,7 @@ async_datatype_commit(async_instance_t *aid, H5VL_async_t *parent_obj, const H5V
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -10018,6 +10055,7 @@ async_datatype_commit(async_instance_t *aid, H5VL_async_t *parent_obj, const H5V
     async_task->async_obj    = async_obj;
     async_task->parent_obj   = parent_obj;
 
+    retain_async_task(async_task);
     async_obj->create_task  = async_task;
     async_obj->under_vol_id = async_task->under_vol_id;
 
@@ -10207,7 +10245,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free(args->name);
     args->name = NULL;
     if (args->tapl_id > 0)
@@ -10264,7 +10302,7 @@ async_datatype_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
         goto error;
     }
-    async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
     async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
@@ -10303,7 +10341,7 @@ async_datatype_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -10324,6 +10362,7 @@ async_datatype_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_
     async_task->async_obj    = async_obj;
     async_task->parent_obj   = parent_obj;
 
+    retain_async_task(async_task);
     async_obj->create_task  = async_task;
     async_obj->under_vol_id = async_task->under_vol_id;
 
@@ -10581,7 +10620,7 @@ async_datatype_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -10855,7 +10894,7 @@ async_datatype_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -11128,7 +11167,7 @@ async_datatype_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -11238,12 +11277,13 @@ async_datatype_close_fn(void *foo)
     hbool_t                      is_lib_state_restored = false;
     async_task_t *               task                  = (async_task_t *)foo;
     async_datatype_close_args_t *args                  = (async_datatype_close_args_t *)(task->args);
-    herr_t                       status;
+    herr_t                       status                = -1;
 
 #ifdef ENABLE_TIMING
     task->start_time = clock();
 #endif
 
+    bool release_unopened = false;
     func_enter(__func__, NULL);
 
     assert(args);
@@ -11265,7 +11305,10 @@ async_datatype_close_fn(void *foo)
         }
         else {
             if (check_parent_task(task->parent_obj) != 0) {
-                task->err_stack = H5Ecreate_stack();
+                /* An accepted async close consumes the wrapper even when its
+                 * create failed and there is no underlying object to close. */
+                release_unopened = args->asynchronous;
+                task->err_stack  = H5Ecreate_stack();
                 H5Eappend_stack(task->err_stack, task->parent_obj->create_task->err_stack, false);
                 H5Epush(task->err_stack, __FILE__, __func__, __LINE__, async_error_class_g, H5E_VOL,
                         H5E_CANTCREATE, "Parent task failed");
@@ -11342,6 +11385,9 @@ done:
 
     func_log(__func__, "release global lock");
 
+    if (status >= 0 || release_unopened)
+        H5VL_async_free_obj(task->async_obj, __func__);
+
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
@@ -11388,7 +11434,7 @@ async_datatype_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
     args->dt = parent_obj->under_object;
     if (dxpl_id > 0)
         args->dxpl_id = H5Pcopy(dxpl_id);
-    args->req = req;
+    args->asynchronous = !is_blocking && req != NULL;
 
     if (req) {
         H5VL_async_t *new_req;
@@ -11398,7 +11444,7 @@ async_datatype_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -11730,7 +11776,7 @@ async_file_create(async_instance_t *aid, const char *name, unsigned flags, hid_t
             goto error;
         }
         set_request_task(new_req, async_task);
-        new_req->file_async_obj = async_obj;
+        new_req->file_async_obj = retain_async_obj(async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -11766,6 +11812,7 @@ async_file_create(async_instance_t *aid, const char *name, unsigned flags, hid_t
     }
     lock_self = true;
 
+    retain_async_task(async_task);
     async_obj->create_task  = async_task;
     async_obj->under_vol_id = async_task->under_vol_id;
 
@@ -12033,7 +12080,7 @@ async_file_open(task_type_t qtype, async_instance_t *aid, const char *name, unsi
             goto error;
         }
         set_request_task(new_req, async_task);
-        new_req->file_async_obj = async_obj;
+        new_req->file_async_obj = retain_async_obj(async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -12066,6 +12113,7 @@ async_file_open(task_type_t qtype, async_instance_t *aid, const char *name, unsi
     }
     lock_self = true;
 
+    retain_async_task(async_task);
     async_obj->create_task  = async_task;
     async_obj->under_vol_id = async_task->under_vol_id;
 
@@ -12291,7 +12339,7 @@ async_file_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_ob
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -12563,7 +12611,7 @@ async_file_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -12849,7 +12897,7 @@ async_file_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -12970,12 +13018,13 @@ async_file_close_fn(void *foo)
     hbool_t                  is_lib_state_restored = false;
     async_task_t *           task                  = (async_task_t *)foo;
     async_file_close_args_t *args                  = (async_file_close_args_t *)(task->args);
-    herr_t                   status;
+    herr_t                   status                = -1;
 
 #ifdef ENABLE_TIMING
     task->start_time = clock();
 #endif
 
+    bool release_unopened = false;
     func_enter(__func__, NULL);
 
     assert(args);
@@ -12997,7 +13046,10 @@ async_file_close_fn(void *foo)
         }
         else {
             if (check_parent_task(task->parent_obj) != 0) {
-                task->err_stack = H5Ecreate_stack();
+                /* An accepted async close consumes the wrapper even when its
+                 * create failed and there is no underlying object to close. */
+                release_unopened = args->asynchronous;
+                task->err_stack  = H5Ecreate_stack();
                 H5Eappend_stack(task->err_stack, task->parent_obj->create_task->err_stack, false);
                 H5Epush(task->err_stack, __FILE__, __func__, __LINE__, async_error_class_g, H5E_VOL,
                         H5E_CANTCREATE, "Parent task failed");
@@ -13087,6 +13139,9 @@ done:
 
     func_log(__func__, "file async resources freed");
 
+    if (status >= 0 || release_unopened)
+        H5VL_async_free_obj(task->async_obj, __func__);
+
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
@@ -13153,7 +13208,7 @@ async_file_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
             goto error;
         }
         set_request_task(new_req, async_task);
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -13170,7 +13225,7 @@ async_file_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
     args->file = parent_obj->under_object;
     if (dxpl_id > 0)
         args->dxpl_id = H5Pcopy(dxpl_id);
-    args->req = req;
+    args->asynchronous = !is_blocking && req != NULL;
 
     // Retrieve current library state
     if (H5VLretrieve_lib_state(&async_task->h5_state) < 0) {
@@ -13382,7 +13437,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free(args->name);
     args->name = NULL;
     if (args->lcpl_id > 0)
@@ -13443,7 +13498,7 @@ async_group_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_l
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
         goto error;
     }
-    async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
     async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
@@ -13488,7 +13543,7 @@ async_group_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_l
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -13514,6 +13569,7 @@ async_group_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_l
     async_task->async_obj    = async_obj;
     async_task->parent_obj   = parent_obj;
 
+    retain_async_task(async_task);
     async_obj->create_task  = async_task;
     async_obj->under_vol_id = async_task->under_vol_id;
 
@@ -13705,7 +13761,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free(args->name);
     args->name = NULL;
     if (args->gapl_id > 0)
@@ -13762,7 +13818,7 @@ async_group_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
         goto error;
     }
-    async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
     async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
@@ -13801,7 +13857,7 @@ async_group_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -13822,6 +13878,7 @@ async_group_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc
     async_task->async_obj    = async_obj;
     async_task->parent_obj   = parent_obj;
 
+    retain_async_task(async_task);
     async_obj->create_task  = async_task;
     async_obj->under_vol_id = async_task->under_vol_id;
 
@@ -14084,7 +14141,7 @@ async_group_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_o
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -14357,7 +14414,7 @@ async_group_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -14630,7 +14687,7 @@ async_group_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -14740,12 +14797,13 @@ async_group_close_fn(void *foo)
     hbool_t                   is_lib_state_restored = false;
     async_task_t *            task                  = (async_task_t *)foo;
     async_group_close_args_t *args                  = (async_group_close_args_t *)(task->args);
-    herr_t                    status;
+    herr_t                    status                = -1;
 
 #ifdef ENABLE_TIMING
     task->start_time = clock();
 #endif
 
+    bool release_unopened = false;
     func_enter(__func__, NULL);
 
     assert(args);
@@ -14767,7 +14825,10 @@ async_group_close_fn(void *foo)
         }
         else {
             if (check_parent_task(task->parent_obj) != 0) {
-                task->err_stack = H5Ecreate_stack();
+                /* An accepted async close consumes the wrapper even when its
+                 * create failed and there is no underlying object to close. */
+                release_unopened = args->asynchronous;
+                task->err_stack  = H5Ecreate_stack();
                 H5Eappend_stack(task->err_stack, task->parent_obj->create_task->err_stack, false);
                 H5Epush(task->err_stack, __FILE__, __func__, __LINE__, async_error_class_g, H5E_VOL,
                         H5E_CANTCREATE, "Parent task failed");
@@ -14848,6 +14909,9 @@ done:
 
     func_log(__func__, "release global lock");
 
+    if (status >= 0 || release_unopened)
+        H5VL_async_free_obj(task->async_obj, __func__);
+
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
@@ -14894,7 +14958,7 @@ async_group_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
     args->grp = parent_obj->under_object;
     if (dxpl_id > 0)
         args->dxpl_id = H5Pcopy(dxpl_id);
-    args->req = req;
+    args->asynchronous = !is_blocking && req != NULL;
 
     if (req) {
         H5VL_async_t *new_req;
@@ -14904,7 +14968,7 @@ async_group_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -15130,7 +15194,7 @@ done:
     task->h5_state = NULL;
 
     free_link_create_args(&args->args);
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     if (args->lcpl_id > 0)
         H5Pclose(args->lcpl_id);
     if (args->lapl_id > 0)
@@ -15163,7 +15227,6 @@ async_link_create(task_type_t qtype, async_instance_t *aid, H5VL_link_create_arg
                   H5VL_async_t *parent_obj, const H5VL_loc_params_t *loc_params, hid_t lcpl_id, hid_t lapl_id,
                   hid_t dxpl_id, void **req)
 {
-    H5VL_async_t *            async_obj   = NULL;
     async_task_t *            async_task  = NULL;
     async_link_create_args_t *args        = NULL;
     bool                      lock_parent = false;
@@ -15190,14 +15253,6 @@ async_link_create(task_type_t qtype, async_instance_t *aid, H5VL_link_create_arg
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
         goto error;
     }
-    /* create a new async object */
-    if ((async_obj = H5VL_async_new_obj(NULL, parent_obj->under_vol_id)) == NULL) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
-        goto error;
-    }
-    async_obj->file_async_obj = parent_obj->file_async_obj;
-    async_obj->file_scope     = parent_obj->file_scope;
-    async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -15235,7 +15290,7 @@ async_link_create(task_type_t qtype, async_instance_t *aid, H5VL_link_create_arg
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -15257,9 +15312,6 @@ async_link_create(task_type_t qtype, async_instance_t *aid, H5VL_link_create_arg
     async_task->under_vol_id = parent_obj->under_vol_id;
     async_task->async_obj    = parent_obj;
     async_task->parent_obj   = parent_obj;
-
-    async_obj->create_task  = async_task;
-    async_obj->under_vol_id = async_task->under_vol_id;
 
     /* Lock parent_obj */
     while (1) {
@@ -15442,8 +15494,8 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params1);
-    free_loc_param((H5VL_loc_params_t *)args->loc_params2);
+    free_owned_loc_param(args->loc_params1);
+    free_owned_loc_param(args->loc_params2);
     if (args->lcpl_id > 0)
         H5Pclose(args->lcpl_id);
     if (args->lapl_id > 0)
@@ -15546,7 +15598,7 @@ async_link_copy(async_instance_t *aid, H5VL_async_t *parent_obj1, const H5VL_loc
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -15752,8 +15804,8 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params1);
-    free_loc_param((H5VL_loc_params_t *)args->loc_params2);
+    free_owned_loc_param(args->loc_params1);
+    free_owned_loc_param(args->loc_params2);
     if (args->lcpl_id > 0)
         H5Pclose(args->lcpl_id);
     if (args->lapl_id > 0)
@@ -15857,7 +15909,7 @@ async_link_move(async_instance_t *aid, H5VL_async_t *parent_obj1, const H5VL_loc
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -16062,7 +16114,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free_link_get_args(&args->args);
     if (args->dxpl_id > 0)
         H5Pclose(args->dxpl_id);
@@ -16143,7 +16195,7 @@ async_link_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_ob
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -16349,7 +16401,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free_link_spec_args(&args->args);
     if (args->dxpl_id > 0)
         H5Pclose(args->dxpl_id);
@@ -16431,7 +16483,7 @@ async_link_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -16634,7 +16686,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free_native_link_optional_args(args);
     if (args->dxpl_id > 0)
         H5Pclose(args->dxpl_id);
@@ -16716,7 +16768,7 @@ async_link_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -16923,7 +16975,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     if (args->dxpl_id > 0)
         H5Pclose(args->dxpl_id);
     free(args);
@@ -16981,7 +17033,7 @@ async_object_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
         goto error;
     }
-    async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
     async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
@@ -17017,7 +17069,7 @@ async_object_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -17038,6 +17090,7 @@ async_object_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
     async_task->async_obj    = async_obj;
     async_task->parent_obj   = parent_obj;
 
+    retain_async_task(async_task);
     async_obj->create_task  = async_task;
     async_obj->under_vol_id = async_task->under_vol_id;
 
@@ -17226,10 +17279,10 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->src_loc_params);
+    free_owned_loc_param(args->src_loc_params);
     free(args->src_name);
     args->src_name = NULL;
-    free_loc_param((H5VL_loc_params_t *)args->dst_loc_params);
+    free_owned_loc_param(args->dst_loc_params);
     free(args->dst_name);
     args->dst_name = NULL;
     if (args->ocpypl_id > 0)
@@ -17330,7 +17383,7 @@ async_object_copy(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -17538,7 +17591,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free_object_get_args(&args->args);
     if (args->dxpl_id > 0)
         H5Pclose(args->dxpl_id);
@@ -17620,7 +17673,7 @@ async_object_get(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -17825,7 +17878,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free_object_spec_args(&args->args);
     if (args->dxpl_id > 0)
         H5Pclose(args->dxpl_id);
@@ -17913,7 +17966,7 @@ async_object_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pa
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -18116,7 +18169,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_loc_param((H5VL_loc_params_t *)args->loc_params);
+    free_owned_loc_param(args->loc_params);
     free_native_object_optional_args(args);
     if (args->dxpl_id > 0)
         H5Pclose(args->dxpl_id);
@@ -18198,7 +18251,7 @@ async_object_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pa
         }
         set_request_task(new_req, async_task);
         /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
+        new_req->file_async_obj = retain_async_obj(parent_obj->file_async_obj);
         *req                    = (void *)new_req;
     }
     else {
@@ -18324,6 +18377,7 @@ H5VL_async_new_obj(void *under_obj, hid_t under_vol_id)
 #ifdef ENABLE_WRITE_MEMCPY
     new_obj->attr_npoints = -1;
 #endif
+    atomic_init(&new_obj->ref_count, 1);
     new_obj->magic        = ASYNC_MAGIC;
     new_obj->under_object = under_obj;
     new_obj->under_vol_id = under_vol_id;
@@ -18331,6 +18385,8 @@ H5VL_async_new_obj(void *under_obj, hid_t under_vol_id)
 
     if (ABT_mutex_create(&(new_obj->obj_mutex)) != ABT_SUCCESS) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_create\n", __func__);
+        H5Idec_ref(under_vol_id);
+        free(new_obj);
         return NULL;
     }
 
@@ -18365,6 +18421,8 @@ H5VL_async_free_obj(H5VL_async_t *obj, const char *call_func)
         return 0;
 
     assert(obj->magic == ASYNC_MAGIC);
+    if (atomic_fetch_sub(&obj->ref_count, 1) != 1)
+        return 0;
 
     err_id = H5Eget_current_stack();
 
@@ -18378,6 +18436,10 @@ H5VL_async_free_obj(H5VL_async_t *obj, const char *call_func)
     /* memset(obj, 0, sizeof(H5VL_async_t)); */
     if (obj->my_task)
         release_async_task(obj->my_task, call_func);
+    if (obj->create_task)
+        release_async_task(obj->create_task, call_func);
+    if (obj->file_async_obj && obj->file_async_obj != obj)
+        H5VL_async_free_obj(obj->file_async_obj, call_func);
     free(obj);
 
     func_leave(__func__);
@@ -18679,7 +18741,7 @@ H5VL_async_get_wrap_ctx(const void *obj, void **wrap_ctx)
     /* Increment reference count on underlying VOL ID, and copy the VOL info */
     new_wrap_ctx->under_vol_id = under_vol_id;
     H5Iinc_ref(new_wrap_ctx->under_vol_id);
-    new_wrap_ctx->file_async_obj = o_async->file_async_obj;
+    new_wrap_ctx->file_async_obj = retain_async_obj(o_async->file_async_obj);
     new_wrap_ctx->file_scope     = o_async->file_scope;
 
     under_object = o_async->under_object;
@@ -18722,7 +18784,7 @@ H5VL_async_wrap_object(void *obj, H5I_type_t obj_type, void *_wrap_ctx)
             return NULL;
         }
 
-        new_obj->file_async_obj = wrap_ctx->file_async_obj;
+        new_obj->file_async_obj = retain_async_obj(wrap_ctx->file_async_obj);
         new_obj->file_scope     = wrap_ctx->file_scope;
     }
     else
@@ -18794,6 +18856,7 @@ H5VL_async_free_wrap_ctx(void *_wrap_ctx)
     H5Eset_current_stack(err_id);
 
     /* Free async wrap context object itself */
+    H5VL_async_free_obj(wrap_ctx->file_async_obj, __func__);
     free(wrap_ctx);
 
     return 0;
@@ -21687,8 +21750,6 @@ H5VL_async_request_free(void *obj)
     if (task) {
         // A completed file-close task still has its queue reference.
         if (task->func == async_file_close_fn && task->is_done && remove_task_from_queue(task) == 0) {
-            if (request_status(task) == H5VL_REQUEST_STATUS_SUCCEED)
-                H5VL_async_free_obj(o->file_async_obj, __func__);
             release_async_task(task, __func__);
         }
     }

@@ -137,6 +137,24 @@ main(void)
         fprintf(stderr, "File wait missed a read through the reopened file handle\n");
         goto done;
     }
+    if (H5Dclose(reopened_dset) < 0)
+        goto done;
+    reopened_dset = H5I_INVALID_HID;
+    if (H5Fclose(reopened) < 0)
+        goto done;
+    reopened = H5I_INVALID_HID;
+
+    /* Keep the original dataset alive across file close and request release. */
+    if (H5Fclose_async(file_b, events) < 0)
+        goto done;
+    file_b = H5I_INVALID_HID;
+    if (H5ESwait(events, H5ES_WAIT_FOREVER, &pending, &failed) < 0 || failed || pending)
+        goto done;
+    result = 0;
+    if (H5Dread(dset, H5T_NATIVE_INT, space, space, H5P_DEFAULT, &result) < 0 || result != original) {
+        fprintf(stderr, "An open dataset must remain readable after its file handle closes\n");
+        goto done;
+    }
     ret = 0;
 
 done:
