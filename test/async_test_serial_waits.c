@@ -1,5 +1,6 @@
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "hdf5.h"
 #include "h5_async_lib.h"
@@ -14,6 +15,25 @@ record_cancellation(const H5ES_op_info_t *info, H5ES_status_t status, hid_t erro
     return 0;
 }
 
+/* Track copies of the read's transfer property list through cancellation. */
+static herr_t
+track_copy(const char *name, size_t size, void *value)
+{
+    (void)name;
+    (void)size;
+    ++**(int **)value;
+    return 0;
+}
+
+static herr_t
+track_close(const char *name, size_t size, void *value)
+{
+    (void)name;
+    (void)size;
+    --**(int **)value;
+    return 0;
+}
+
 int
 main(void)
 {
@@ -24,6 +44,17 @@ main(void)
     hbool_t failed;
     size_t pending;
     bool paused = false;
+
+    static int live_lists = 1;
+    int *counter = &live_lists;
+    hid_t read_dxpl = H5I_INVALID_HID;
+#ifdef ENABLE_WRITE_MEMCPY
+    static unsigned char buffer[1048576];
+    hsize_t extent = sizeof(buffer);
+    hid_t bulk_space = H5I_INVALID_HID, bulk = H5I_INVALID_HID;
+    if (setenv("HDF5_ASYNC_MAX_MEM_MB", "1", 1) != 0)
+        return 1;
+#endif
 
     file_a = H5Fcreate("wait_file_a.h5", H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
     file_b = H5Fcreate("wait_file_b.h5", H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
@@ -50,6 +81,16 @@ main(void)
     if (H5ESwait(events, H5ES_WAIT_FOREVER, &pending, &failed) < 0 || failed || pending)
         goto done;
 
+#ifdef ENABLE_WRITE_MEMCPY
+    bulk_space = H5Screate_simple(1, &extent, NULL);
+    if (bulk_space < 0)
+        goto done;
+    bulk = H5Dcreate2(file_b, "budget", H5T_NATIVE_UCHAR, bulk_space, H5P_DEFAULT, H5P_DEFAULT,
+                      H5P_DEFAULT);
+    if (bulk < 0)
+        goto done;
+#endif
+
     if (H5ESregister_complete_func(events, record_cancellation, &canceled) < 0 ||
         H5Pset_dxpl_delay(dxpl, 0) < 0 || H5Pset_dxpl_pause(dxpl, true) < 0)
         goto done;
@@ -59,6 +100,26 @@ main(void)
         fprintf(stderr, "Canceling an undispatched write should complete it as canceled\n");
         goto done;
     }
+
+    read_dxpl = H5Pcopy(dxpl);
+    if (read_dxpl < 0 ||
+        H5Pinsert2(read_dxpl, "live copies", sizeof(counter), &counter, NULL, NULL, NULL, track_copy,
+                   NULL, track_close) < 0 ||
+        H5Dread_async(dset, H5T_NATIVE_INT, space, space, read_dxpl, &result, events) < 0 ||
+        live_lists < 2 || H5EScancel(events, &pending, &failed) < 0 || failed || pending ||
+        canceled != 2 || result != 0 || live_lists != 1) {
+        fprintf(stderr, "Canceling a queued read should release its copied transfer list\n");
+        goto done;
+    }
+#ifdef ENABLE_WRITE_MEMCPY
+    /* The earlier scalar write occupied part of the limit. A subsequent
+     * full-budget write can remain paused only if cancellation refunded it. */
+    if (H5Dwrite_async(bulk, H5T_NATIVE_UCHAR, bulk_space, bulk_space, dxpl, buffer, events) < 0 ||
+        H5EScancel(events, &pending, &failed) < 0 || failed || pending || canceled != 3) {
+        fprintf(stderr, "The full copy budget should be available before file close\n");
+        goto done;
+    }
+#endif
 
     if (H5Fstart(file_b, H5P_DEFAULT) < 0)
         goto done;
@@ -76,6 +137,14 @@ done:
         H5ESwait(events, H5ES_WAIT_FOREVER, &pending, &failed);
         H5ESclose(events);
     }
+    if (read_dxpl >= 0)
+        H5Pclose(read_dxpl);
+#ifdef ENABLE_WRITE_MEMCPY
+    if (bulk >= 0)
+        H5Dclose(bulk);
+    if (bulk_space >= 0)
+        H5Sclose(bulk_space);
+#endif
     if (dxpl >= 0)
         H5Pclose(dxpl);
     if (dset >= 0)

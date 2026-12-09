@@ -2051,9 +2051,9 @@ release_async_task(async_task_t *task, const char *call_func)
 
     ABT_mutex_lock(task->task_mutex);
 
+    if (task->h5_state)
+        H5VLfree_lib_state(task->h5_state);
     if (task->args && task->free_args) {
-        if (task->h5_state)
-            H5VLfree_lib_state(task->h5_state);
         task->free_args(task->args);
     }
     else
@@ -7850,6 +7850,29 @@ error:
 } // End async_dataset_open
 
 static void
+free_dataset_read_args(void *data)
+{
+    async_dataset_read_args_t *args = data;
+
+    for (size_t i = 0; i < args->count; i++) {
+        if (args->mem_type_id[i] > 0)
+            H5Tclose(args->mem_type_id[i]);
+        if (args->mem_space_id[i] > H5S_PLIST && args->mem_space_id[i] < H5S_UNLIMITED)
+            H5Sclose(args->mem_space_id[i]);
+        if (args->file_space_id[i] > H5S_PLIST && args->file_space_id[i] < H5S_UNLIMITED)
+            H5Sclose(args->file_space_id[i]);
+    }
+    if (args->plist_id > 0)
+        H5Pclose(args->plist_id);
+    free(args->mem_type_id);
+    free(args->mem_space_id);
+    free(args->file_space_id);
+    free(args->dset);
+    free(args->buf);
+    free(args);
+}
+
+static void
 async_dataset_read_fn(void *foo)
 {
     hbool_t                    acquired              = false;
@@ -7954,39 +7977,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    for (size_t i = 0; i < args->count; i++) {
-        if (args->mem_type_id[i] > 0)
-            H5Tclose(args->mem_type_id[i]);
-        if (args->mem_space_id[i] > H5S_PLIST && args->mem_space_id[i] < H5S_UNLIMITED)
-            H5Sclose(args->mem_space_id[i]);
-        if (args->file_space_id[i] > H5S_PLIST && args->file_space_id[i] < H5S_UNLIMITED)
-            H5Sclose(args->file_space_id[i]);
-    }
-    if (args->mem_type_id) {
-        free(args->mem_type_id);
-        args->mem_type_id = NULL;
-    }
-    if (args->mem_space_id) {
-        free(args->mem_space_id);
-        args->mem_space_id = NULL;
-    }
-    if (args->file_space_id) {
-        free(args->file_space_id);
-        args->file_space_id = NULL;
-    }
-    if (args->plist_id > 0) {
-        H5Pclose(args->plist_id);
-        args->plist_id = 0;
-    }
-    if (args->dset) {
-        free(args->dset);
-        args->dset = NULL;
-    }
-    if (args->buf) {
-        free(args->buf);
-        args->buf = NULL;
-    }
-    free(args);
+    free_dataset_read_args(args);
     task->args = NULL;
 
     if (is_lock == 1) {
@@ -8104,6 +8095,7 @@ async_dataset_read(async_instance_t *aid, size_t count, H5VL_async_t **parent_ob
         goto done;
     }
 
+    async_task->free_args    = free_dataset_read_args;
     async_task->func         = async_dataset_read_fn;
     async_task->args         = args;
     async_task->op           = READ;
@@ -8190,34 +8182,9 @@ error:
     async_instance_g->start_abt_push = async_instance_g->prev_push_state;
 
     if (async_task && async_task->args) {
-        for (size_t i = 0; i < count; i++) {
-            if (args->mem_type_id && args->mem_type_id[i] > 0)
-                H5Tclose(args->mem_type_id[i]);
-            if (args->mem_space_id && args->mem_space_id[i] > H5S_PLIST &&
-                args->mem_space_id[i] < H5S_UNLIMITED)
-                H5Sclose(args->mem_space_id[i]);
-            if (args->file_space_id && args->file_space_id[i] > H5S_PLIST &&
-                args->file_space_id[i] < H5S_UNLIMITED)
-                H5Sclose(args->file_space_id[i]);
-        }
-
-        if (args->mem_type_id)
-            free(args->mem_type_id);
-        if (args->mem_space_id)
-            free(args->mem_space_id);
-        if (args->file_space_id)
-            free(args->file_space_id);
-
-        if (plist_id > 0)
-            H5Pclose(args->plist_id);
-        if (args->buf)
-            free(args->buf);
-        if (args->dset)
-            free(args->dset);
-    }
-
-    if (async_task)
+        free_dataset_read_args(async_task->args);
         async_task->args = NULL;
+    }
 
     if (lock_parent) {
         if (ABT_mutex_unlock(parent_obj[0]->obj_mutex) != ABT_SUCCESS)
@@ -21693,6 +21660,9 @@ H5VL_async_request_cancel(void *obj, H5VL_request_status_t *status)
     async_task_t  *task = request->my_task;
     async_qhead_t *qhead = &async_instance_g->qhead;
     hid_t          cancel_stack;
+    void          *canceled_args = NULL;
+    void          *saved_state = NULL;
+    void         (*free_args)(void *) = NULL;
 
     if (!task) {
         if (request->under_object)
@@ -21724,6 +21694,15 @@ H5VL_async_request_cancel(void *obj, H5VL_request_status_t *status)
             if (task->func == async_file_close_fn && task->async_obj->close_task == task)
                 task->async_obj->close_task = NULL;
 
+            /* Detach unexecuted payloads before publishing completion. HDF5
+             * cleanup may invoke callbacks and must run outside the queue lock. */
+            if (task->free_args) {
+                free_args = task->free_args;
+                canceled_args = task->args;
+                task->args = NULL;
+            }
+            saved_state = task->h5_state;
+            task->h5_state = NULL;
             task->err_stack = cancel_stack;
             cancel_stack = H5I_INVALID_HID;
             task->canceled = true;
@@ -21745,6 +21724,10 @@ H5VL_async_request_cancel(void *obj, H5VL_request_status_t *status)
     }
 
     ABT_mutex_unlock(qhead->head_mutex);
+    if (saved_state)
+        H5VLfree_lib_state(saved_state);
+    if (canceled_args)
+        free_args(canceled_args);
     if (cancel_stack >= 0)
         H5Eclose_stack(cancel_stack);
     return 0;
