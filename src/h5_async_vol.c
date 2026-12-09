@@ -158,7 +158,8 @@ typedef struct async_task_t {
     atomic_bool           is_done;
     bool                  dispatch_failed;
     bool                  canceled;
-    uint64_t              file_scope; /* Stable across object wrapper lifetimes. */
+    uint64_t              file_scope;       /* Stable across object wrapper lifetimes. */
+    uint64_t              other_file_scope; /* Optional second endpoint for file-scoped waits. */
     unsigned int          waiters;
     struct async_task_t * visit_next, *visited_next;
     ABT_thread            abt_thread;
@@ -2533,6 +2534,17 @@ H5VL_async_set_request_dep(void *request, void *parent_request)
     return ret_val;
 }
 
+static bool
+task_matches_wait(async_task_t *task, H5VL_async_t *obj, bool file_scope)
+{
+    if (task->is_done)
+        return false;
+    if (!file_scope)
+        return task->async_obj == obj;
+    return task->file_scope == obj->file_scope ||
+           (task->other_file_scope && task->other_file_scope == obj->file_scope);
+}
+
 static herr_t
 wait_for_queued_tasks(H5VL_async_t *obj, bool file_scope)
 {
@@ -2546,7 +2558,7 @@ wait_for_queued_tasks(H5VL_async_t *obj, bool file_scope)
         return -1;
 
     DL_FOREACH(qhead->queue, task)
-    if (!task->is_done && (file_scope ? task->file_scope == obj->file_scope : task->async_obj == obj))
+    if (task_matches_wait(task, obj, file_scope))
         count++;
 
     if (count) {
@@ -2558,8 +2570,7 @@ wait_for_queued_tasks(H5VL_async_t *obj, bool file_scope)
 
         DL_FOREACH(qhead->queue, task)
         {
-            if (!task->is_done &&
-                (file_scope ? task->file_scope == obj->file_scope : task->async_obj == obj)) {
+            if (task_matches_wait(task, obj, file_scope)) {
                 retain_async_task(task);
                 tasks[index++] = task;
             }
@@ -14301,7 +14312,8 @@ done:
 
 static herr_t
 async_group_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_obj,
-                     H5VL_group_specific_args_t *spec_args, hid_t dxpl_id, void **req)
+                     H5VL_group_specific_args_t *spec_args, uint64_t child_file_scope, hid_t dxpl_id,
+                     void **req)
 {
     async_task_t *               async_task  = NULL;
     async_group_specific_args_t *args        = NULL;
@@ -14359,12 +14371,13 @@ async_group_specific(task_type_t qtype, async_instance_t *aid, H5VL_async_t *par
         goto done;
     }
 
-    async_task->func         = async_group_specific_fn;
-    async_task->args         = args;
-    async_task->op           = READ;
-    async_task->under_vol_id = parent_obj->under_vol_id;
-    async_task->async_obj    = parent_obj;
-    async_task->parent_obj   = parent_obj;
+    async_task->other_file_scope = child_file_scope;
+    async_task->func             = async_group_specific_fn;
+    async_task->args             = args;
+    async_task->op               = READ;
+    async_task->under_vol_id     = parent_obj->under_vol_id;
+    async_task->async_obj        = parent_obj;
+    async_task->parent_obj       = parent_obj;
 
     /* Lock parent_obj */
     while (1) {
@@ -15236,6 +15249,8 @@ async_link_create(task_type_t qtype, async_instance_t *aid, H5VL_link_create_arg
         goto done;
     }
 
+    if (create_args->op_type == H5VL_LINK_CREATE_HARD && create_args->args.hard.curr_obj)
+        async_task->other_file_scope = ((H5VL_async_t *)create_args->args.hard.curr_obj)->file_scope;
     async_task->func         = async_link_create_fn;
     async_task->args         = args;
     async_task->op           = WRITE;
@@ -15545,6 +15560,8 @@ async_link_copy(async_instance_t *aid, H5VL_async_t *parent_obj1, const H5VL_loc
         goto done;
     }
 
+    if (parent_obj1 && parent_obj2)
+        async_task->other_file_scope = parent_obj2->file_scope;
     async_task->func         = async_link_copy_fn;
     async_task->args         = args;
     async_task->op           = WRITE;
@@ -15854,6 +15871,8 @@ async_link_move(async_instance_t *aid, H5VL_async_t *parent_obj1, const H5VL_loc
         goto done;
     }
 
+    if (parent_obj1 && parent_obj2)
+        async_task->other_file_scope = parent_obj2->file_scope;
     async_task->func         = async_link_move_fn;
     async_task->args         = args;
     async_task->op           = READ;
@@ -17325,6 +17344,8 @@ async_object_copy(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
         goto done;
     }
 
+    if (parent_obj1 && parent_obj2)
+        async_task->other_file_scope = parent_obj2->file_scope;
     async_task->func         = async_object_copy_fn;
     async_task->args         = args;
     async_task->op           = WRITE;
@@ -20518,7 +20539,9 @@ H5VL_async_group_specific(void *obj, H5VL_group_specific_args_t *args, hid_t dxp
     H5VL_async_dxpl_set_pause(dxpl_id);
 
     /* Unpack arguments to get at the child file pointer when mounting a file */
+    uint64_t child_file_scope = 0;
     if (args->op_type == H5VL_GROUP_MOUNT) {
+        child_file_scope = ((H5VL_async_t *)args->args.mount.child_file)->file_scope;
         /* Make a (shallow) copy of the arguments */
         memcpy(&my_args, args, sizeof(my_args));
 
@@ -20544,7 +20567,8 @@ H5VL_async_group_specific(void *obj, H5VL_group_specific_args_t *args, hid_t dxp
             *req = H5VL_async_new_obj(*req, under_vol_id);
     }
     else {
-        if ((ret_value = async_group_specific(qtype, async_instance_g, o, new_args, dxpl_id, req)) < 0)
+        if ((ret_value = async_group_specific(qtype, async_instance_g, o, new_args, child_file_scope, dxpl_id,
+                                              req)) < 0)
             fprintf(fout_g, "  [ASYNC VOL ERROR] with async_group_specific\n");
     }
 
