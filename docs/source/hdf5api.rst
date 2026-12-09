@@ -60,6 +60,12 @@ File operations
     
     herr_t H5Fclose_async(hid_t file_id, hid_t es_id)
     
+When the underlying native HDF5 file is writable, ``H5Fclose_async`` waits
+for the close to finish before returning, even with a single file handle.
+This keeps the file ID available if HDF5 needs it to flush a shared file.
+The close also waits when the connector cannot determine the access mode,
+including when the underlying open is still pending.
+
 ----------------
 Group operations
 ----------------

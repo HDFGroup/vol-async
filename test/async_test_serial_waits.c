@@ -137,14 +137,15 @@ main(void)
         fprintf(stderr, "File wait missed a read through the reopened file handle\n");
         goto done;
     }
-    if (H5Dclose(reopened_dset) < 0)
+    /* Close a separately opened writable handle while the original is live. */
+    hid_t independent = H5Fopen("wait_file_b.h5", H5F_ACC_RDWR, H5P_DEFAULT);
+    if (independent < 0 || H5Fclose_async(independent, events) < 0 ||
+        H5ESwait(events, H5ES_WAIT_FOREVER, &pending, &failed) < 0 || failed || pending) {
+        fprintf(stderr, "Asynchronous close of a separately opened writable handle failed\n");
         goto done;
-    reopened_dset = H5I_INVALID_HID;
-    if (H5Fclose(reopened) < 0)
-        goto done;
-    reopened = H5I_INVALID_HID;
-
-    /* Keep the original dataset alive across file close and request release. */
+    }
+    /* Keep both writable file handles and their datasets live until the
+     * original file's asynchronous close request completes. */
     if (H5Fclose_async(file_b, events) < 0)
         goto done;
     file_b = H5I_INVALID_HID;
@@ -153,6 +154,12 @@ main(void)
     result = 0;
     if (H5Dread(dset, H5T_NATIVE_INT, space, space, H5P_DEFAULT, &result) < 0 || result != original) {
         fprintf(stderr, "An open dataset must remain readable after its file handle closes\n");
+        goto done;
+    }
+    if (H5Dwrite(reopened_dset, H5T_NATIVE_INT, space, space, H5P_DEFAULT, &replacement) < 0 ||
+        H5Fflush(reopened, H5F_SCOPE_LOCAL) < 0 ||
+        H5Dread(dset, H5T_NATIVE_INT, space, space, H5P_DEFAULT, &result) < 0 || result != replacement) {
+        fprintf(stderr, "The reopened handle must remain writable after the original closes\n");
         goto done;
     }
     ret = 0;

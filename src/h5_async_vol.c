@@ -13155,6 +13155,36 @@ done:
     return;
 } // End async_file_close_fn
 
+/* Native file close can look up the public file ID to flush a shared
+ * writable file. HDF5 removes that ID when the VOL close callback returns. */
+static bool
+file_close_needs_id(H5VL_async_t *file, hid_t dxpl_id)
+{
+    const H5VL_class_t * terminal = NULL;
+    H5VL_file_get_args_t args     = {.op_type = H5VL_FILE_GET_INTENT};
+    unsigned             intent   = 0;
+    bool                 wait     = true;
+
+    /* A queued open may not have produced an underlying file yet. */
+    if (!file->under_object)
+        return true;
+
+    args.args.get_intent.flags = &intent;
+    H5E_BEGIN_TRY
+    {
+        if (H5VLintrospect_get_conn_cls(file->under_object, file->under_vol_id, H5VL_GET_CONN_LVL_TERM,
+                                        &terminal) >= 0 &&
+            terminal) {
+            if (terminal->value != H5_VOL_NATIVE)
+                wait = false;
+            else if (H5VLfile_get(file->under_object, file->under_vol_id, &args, dxpl_id, NULL) >= 0)
+                wait = (intent & H5F_ACC_RDWR) != 0;
+        }
+    }
+    H5E_END_TRY
+    return wait;
+}
+
 static herr_t
 async_file_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_obj, hid_t dxpl_id,
                  void **req)
@@ -13163,6 +13193,7 @@ async_file_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
     async_file_close_args_t *args        = NULL;
     bool                     lock_parent = false;
     bool                     is_blocking = false;
+    bool                     wait_for_id = false;
     hbool_t                  acquired    = false;
     unsigned int             mutex_count = 1;
 
@@ -13221,6 +13252,8 @@ async_file_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
         is_blocking     = true;
         args->is_reopen = true;
     }
+
+    wait_for_id = !is_blocking && file_close_needs_id(parent_obj, dxpl_id);
 
     args->file = parent_obj->under_object;
     if (dxpl_id > 0)
@@ -13303,8 +13336,9 @@ async_file_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
 wait:
     aid->start_abt_push = true;
     /* Wait if blocking is needed */
-    if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
+    if (is_blocking || wait_for_id) {
+        /* An accepted async request reports its completed close error in the event set. */
+        if (block_and_wait_task(async_task, __func__) < 0 && (is_blocking || !async_task->is_done))
             goto error;
     }
 
