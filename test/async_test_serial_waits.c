@@ -45,6 +45,7 @@ main(void)
     size_t  pending;
     bool    paused = false;
 
+    hid_t      reopened = H5I_INVALID_HID, reopened_dset = H5I_INVALID_HID;
     static int live_lists = 1;
     int *      counter    = &live_lists;
     hid_t      read_dxpl  = H5I_INVALID_HID;
@@ -127,6 +128,15 @@ main(void)
         fprintf(stderr, "The canceled write changed the dataset\n");
         goto done;
     }
+    reopened = H5Freopen(file_b);
+    if (reopened < 0 || (reopened_dset = H5Dopen2(reopened, "value", H5P_DEFAULT)) < 0)
+        goto done;
+    result = 0;
+    if (H5Dread_async(reopened_dset, H5T_NATIVE_INT, space, space, dxpl, &result, events) < 0 ||
+        H5Fwait(reopened, dxpl) < 0 || result != original) {
+        fprintf(stderr, "File wait missed a read through the reopened file handle\n");
+        goto done;
+    }
     ret = 0;
 
 done:
@@ -136,6 +146,10 @@ done:
         H5ESwait(events, H5ES_WAIT_FOREVER, &pending, &failed);
         H5ESclose(events);
     }
+    if (reopened_dset >= 0)
+        H5Dclose(reopened_dset);
+    if (reopened >= 0)
+        H5Fclose(reopened);
     if (read_dxpl >= 0)
         H5Pclose(read_dxpl);
 #ifdef ENABLE_WRITE_MEMCPY

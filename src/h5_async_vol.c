@@ -115,7 +115,8 @@ works, and perform publicly and display publicly, and to permit others to do so.
 #define FUNC_H5VLCLOSE_LIB_CONTEXT_STR "H5VLfinish_lib_state"
 #endif
 
-FILE *fout_g;
+FILE *                  fout_g;
+static _Atomic uint64_t next_file_scope = 1;
 
 /************/
 /* Typedefs */
@@ -126,6 +127,7 @@ typedef struct H5VL_async_wrap_ctx_t {
     hid_t                under_vol_id;   /* VOL ID for under VOL */
     void *               under_wrap_ctx; /* Object wrapping context for under VOL */
     struct H5VL_async_t *file_async_obj;
+    uint64_t             file_scope;
 } H5VL_async_wrap_ctx_t;
 
 typedef enum { QTYPE_NONE, REGULAR, DEPENDENT, COLLECTIVE, BLOCKING, ISOLATED } task_type_t;
@@ -157,7 +159,9 @@ typedef struct async_task_t {
     atomic_bool           is_done;
     bool                  dispatch_failed;
     bool                  canceled;
-    struct H5VL_async_t * file; /* Queue identity, recorded before dispatch */
+    uint64_t              file_scope; /* Stable across object wrapper lifetimes. */
+    unsigned int          waiters;
+    struct async_task_t * visit_next, *visited_next;
     ABT_thread            abt_thread;
     hid_t                 err_stack;
     int                   n_dep;
@@ -189,6 +193,7 @@ typedef struct H5VL_async_t {
     async_task_t *       close_task;
     async_task_t *       my_task; /* for request */
     struct H5VL_async_t *file_async_obj;
+    uint64_t             file_scope;
     int                  task_cnt;
     int                  attempt_check_cnt;
     ABT_mutex            obj_mutex;
@@ -222,7 +227,7 @@ typedef struct async_instance_t {
     bool          ex_dclose;             /* Delay background thread execution until dset close */
     atomic_bool   start_abt_push;        /* Start pushing tasks to Argobots pool */
     bool          prev_push_state;       /* Previous state of start_abt_push before a change*/
-    bool          pause;                 /* Pause background thread execution */
+    atomic_bool   pause;                 /* Pause background thread execution */
     bool          disable_implicit_file; /* Disable implicit async execution globally */
     bool          disable_implicit;      /* Disable implicit async execution for dxpl */
     bool     disable_implicit_nondrw; /* Disable non-dataset read/write implicit async execution globally */
@@ -1382,7 +1387,7 @@ async_instance_init(int backing_thread_count)
     aid->ex_fclose       = false;
     aid->ex_gclose       = false;
     aid->ex_dclose       = false;
-    aid->pause           = false;
+    atomic_init(&aid->pause, false);
     atomic_init(&aid->start_abt_push, false);
     aid->disable_implicit        = false;
     aid->disable_implicit_file   = false;
@@ -1920,6 +1925,8 @@ H5VL_async_term(void)
     func_log(__func__, "ASYNC VOL terminate");
 
     /* Wait for all operations to complete */
+    if (async_instance_g)
+        async_instance_g->pause = false;
     async_waitall(0);
 
     /* Shut down Argobots */
@@ -2119,10 +2126,6 @@ free_file_async_resources_fn(H5VL_async_t *file, const char *call_func)
     assert(file);
     assert(file->magic == ASYNC_MAGIC);
 
-    // When closing a reopened file
-    if (NULL == file->file_async_obj)
-        return;
-
     if (ABT_mutex_lock(async_instance_g->qhead.head_mutex) != ABT_SUCCESS) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_lock\n", __func__);
         return;
@@ -2130,7 +2133,7 @@ free_file_async_resources_fn(H5VL_async_t *file, const char *call_func)
 
     DL_FOREACH_SAFE(async_instance_g->qhead.queue, task_iter, tmp)
     {
-        if (task_iter->file == file->file_async_obj && task_iter->is_done &&
+        if (task_iter->file_scope == file->file_scope && task_iter->is_done &&
             task_iter->func != async_file_close_fn) {
             DL_DELETE(async_instance_g->qhead.queue, task_iter);
             DL_APPEND(retired, task_iter);
@@ -2252,6 +2255,8 @@ task_is_ready(const async_task_t *task)
 static void
 publish_task_completion(async_task_t *task)
 {
+    async_instance_g->qhead.blocking_waiters -= task->waiters;
+    task->waiters     = 0;
     task->in_abt_pool = false;
     task->is_done     = true;
     ABT_eventual_set(task->eventual, NULL, 0);
@@ -2264,7 +2269,7 @@ dispatch_ready_task(async_qhead_t *qhead, ABT_pool pool, const char *call_func)
     async_task_t *task;
     herr_t        ret = 0;
 
-    if (qhead->active)
+    if (qhead->active || (async_instance_g->pause && !qhead->blocking_waiters))
         return 0;
 
     DL_FOREACH(qhead->queue, task)
@@ -2358,7 +2363,7 @@ add_task_to_queue(async_qhead_t *qhead, async_task_t *task, task_type_t task_typ
 
     task->type = task_type;
     if (task->async_obj)
-        task->file = task->async_obj->file_async_obj ? task->async_obj->file_async_obj : task->async_obj;
+        task->file_scope = task->async_obj->file_scope;
 
     // Need to depend on the object's creation (create/open) task to finish
     /* if (task_type == DEPENDENT) { */
@@ -2449,12 +2454,34 @@ add_task_to_queue(async_qhead_t *qhead, async_task_t *task, task_type_t task_typ
 static bool
 task_depends_on(async_task_t *task, async_task_t *ancestor)
 {
-    if (task == ancestor)
-        return true;
-    for (int i = 0; i < task->n_dep; i++)
-        if (task_depends_on(task->dep_tasks[i], ancestor))
-            return true;
-    return false;
+    /* The queue lock protects both lists. A self-link terminates the visited
+     * list so membership needs no allocation or recursion. */
+    async_task_t *pending = task, *visited = task;
+    bool          found = false;
+    task->visited_next  = task;
+    while (pending) {
+        async_task_t *current = pending;
+        pending               = current->visit_next;
+        if (current == ancestor) {
+            found = true;
+            break;
+        }
+        for (int i = 0; i < current->n_dep; i++) {
+            async_task_t *parent = current->dep_tasks[i];
+            if (parent->visited_next)
+                continue;
+            parent->visited_next = visited;
+            visited              = parent;
+            parent->visit_next   = pending;
+            pending              = parent;
+        }
+    }
+    while (visited) {
+        async_task_t *next    = visited->visited_next;
+        visited->visited_next = visited->visit_next = NULL;
+        visited                                     = next == visited ? NULL : next;
+    }
+    return found;
 }
 
 herr_t
@@ -2505,7 +2532,7 @@ wait_for_queued_tasks(H5VL_async_t *obj, bool file_scope)
         return -1;
 
     DL_FOREACH(qhead->queue, task)
-    if (!task->is_done && (file_scope ? task->file == obj : task->async_obj == obj))
+    if (!task->is_done && (file_scope ? task->file_scope == obj->file_scope : task->async_obj == obj))
         count++;
 
     if (count) {
@@ -2517,7 +2544,8 @@ wait_for_queued_tasks(H5VL_async_t *obj, bool file_scope)
 
         DL_FOREACH(qhead->queue, task)
         {
-            if (!task->is_done && (file_scope ? task->file == obj : task->async_obj == obj)) {
+            if (!task->is_done &&
+                (file_scope ? task->file_scope == obj->file_scope : task->async_obj == obj)) {
                 retain_async_task(task);
                 tasks[index++] = task;
             }
@@ -2550,7 +2578,7 @@ herr_t
 H5VL_async_file_wait(H5VL_async_t *async_obj)
 {
     assert(async_obj);
-    return wait_for_queued_tasks(async_obj->file_async_obj ? async_obj->file_async_obj : async_obj, true);
+    return wait_for_queued_tasks(async_obj, true);
 }
 
 /**
@@ -2796,17 +2824,8 @@ check_app_acquire_mutex_fn(async_task_t *task, unsigned int *mutex_count, hbool_
         usleep(async_instance_g->delay_time);
     }
 
-    while (async_instance_g->pause) {
-        func_log(__func__, "operations are paused");
-        usleep(1000);
-        wait_count++;
-        if (wait_count == 10000) {
-            fprintf(fout_g, "  [      ABT INFO] async operations are paused for 10 seconds, use "
-                            "H5Fstart/H5Dstart to start execution\n");
-            wait_count = 0;
-        }
-    }
-
+    /* Pause controls queue admission. Dispatched operations must be able to
+     * finish, including operations needed by a synchronous caller. */
     if (H5TSmutex_get_attempt_count(&attempt_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_get_attempt_count failed\n", __func__);
         return -1;
@@ -4697,7 +4716,8 @@ block_and_wait_task(async_task_t *async_task, const char *call_func)
         async_task->in_abt_pool = true;
         run_inline              = true;
     }
-    else {
+    else if (!async_task->is_done) {
+        async_task->waiters++;
         qhead->blocking_waiters++;
         dispatch_ready_task(qhead, async_instance_g->pool, call_func);
     }
@@ -4742,11 +4762,6 @@ block_and_wait_task(async_task_t *async_task, const char *call_func)
         ret_val = -1;
     }
 
-    if (!run_inline) {
-        ABT_mutex_lock(qhead->head_mutex);
-        qhead->blocking_waiters--;
-        ABT_mutex_unlock(qhead->head_mutex);
-    }
     release_async_task(async_task, call_func);
     return ret_val;
 }
@@ -4941,6 +4956,7 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
         goto error;
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
 
 #ifdef ENABLE_WRITE_MEMCPY
@@ -5283,6 +5299,7 @@ async_attr_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc_
         goto error;
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
@@ -7385,6 +7402,7 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
         goto error;
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
@@ -7709,6 +7727,7 @@ async_dataset_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
         goto error;
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
@@ -8203,7 +8222,7 @@ async_dataset_read_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_asy
 
     async_task_t *             task_elt;
     async_dataset_read_args_t *iter_args  = NULL;
-    int                        found_task = 0, iter_cnt = 0, total_cnt = 0, is_first = 1;
+    int                        found_task = 0, iter_cnt = 0, total_cnt = 0;
 
     func_enter(__func__, NULL);
 
@@ -8221,20 +8240,13 @@ async_dataset_read_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_asy
         return -1;
     }
 
-    // Reverse iter task list
-    DL_FOREACH2(aid->qhead.queue, task_elt, prev)
-    {
-        // Break out when done reverse iteration
-        if (is_first == 0 && task_elt == aid->qhead.queue)
-            break;
-
-        // Only supports merging collective task
-        if (task_elt->type != COLLECTIVE)
+    for (task_elt = aid->qhead.queue ? aid->qhead.queue->prev : NULL; task_elt;
+         task_elt = task_elt == aid->qhead.queue ? NULL : task_elt->prev) {
+        if (task_elt->type != COLLECTIVE || task_elt->is_done || task_elt->in_abt_pool)
             continue;
 
         // Must be same file and a dset read task
-        if (task_elt->async_obj->file_async_obj == parent_obj[0]->file_async_obj &&
-            task_elt->func == async_dataset_read_fn) {
+        if (task_elt->file_scope == parent_obj[0]->file_scope && task_elt->func == async_dataset_read_fn) {
             // append current read to existing multi dset read
             iter_args = task_elt->args;
             iter_cnt  = iter_args->count;
@@ -8283,16 +8295,15 @@ async_dataset_read_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_asy
             // Retrieve current library state
             if (H5VLretrieve_lib_state(&task_elt->h5_state) < 0) {
                 fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5VLretrieve_lib_state failed\n", __func__);
-                goto done;
+                found_task = -1;
+                break;
             }
 
             found_task = 1;
             func_log(__func__, "merged multi-dset read");
             break;
         }
-        if (found_task)
-            break;
-        is_first = 0;
+
     } // End DL_FOREACH task_elt
 
     if (ABT_mutex_unlock(aid->qhead.head_mutex) != ABT_SUCCESS) {
@@ -8744,7 +8755,7 @@ async_dataset_write_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_as
 {
     async_task_t *              task_elt;
     async_dataset_write_args_t *iter_args  = NULL;
-    int                         found_task = 0, iter_cnt = 0, total_cnt = 0, is_first = 1;
+    int                         found_task = 0, iter_cnt = 0, total_cnt = 0;
 
     func_enter(__func__, NULL);
 
@@ -8762,19 +8773,13 @@ async_dataset_write_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_as
         return -1;
     }
 
-    // Reverse iter task list
-    DL_FOREACH2(aid->qhead.queue, task_elt, prev)
-    {
-        // Break out when done reverse iteration
-        if (is_first == 0 && task_elt == aid->qhead.queue)
-            break;
-
+    for (task_elt = aid->qhead.queue ? aid->qhead.queue->prev : NULL; task_elt;
+         task_elt = task_elt == aid->qhead.queue ? NULL : task_elt->prev) {
         if (task_elt->type != COLLECTIVE || task_elt->is_done || task_elt->in_abt_pool)
             continue;
 
         // Must be same file and a dset write task
-        if (task_elt->async_obj->file_async_obj == parent_obj[0]->file_async_obj &&
-            task_elt->func == async_dataset_write_fn) {
+        if (task_elt->file_scope == parent_obj[0]->file_scope && task_elt->func == async_dataset_write_fn) {
             // append current write to existing multi dset write
             iter_args = task_elt->args;
             iter_cnt  = iter_args->count;
@@ -8823,16 +8828,15 @@ async_dataset_write_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_as
             // Retrieve current library state
             if (H5VLretrieve_lib_state(&task_elt->h5_state) < 0) {
                 fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5VLretrieve_lib_state failed\n", __func__);
-                goto done;
+                found_task = -1;
+                break;
             }
 
             found_task = 1;
             func_log(__func__, "merged multi-dset write");
             break;
         }
-        if (found_task)
-            break;
-        is_first = 0;
+
     } // End task_elt
 
     if (ABT_mutex_unlock(aid->qhead.head_mutex) != ABT_SUCCESS) {
@@ -10132,6 +10136,7 @@ async_datatype_commit(async_instance_t *aid, H5VL_async_t *parent_obj, const H5V
         goto error;
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
@@ -10445,6 +10450,7 @@ async_datatype_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_
         goto error;
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
@@ -11878,6 +11884,7 @@ async_file_create(async_instance_t *aid, const char *name, unsigned flags, hid_t
         goto error;
     }
     async_obj->file_async_obj = async_obj;
+    async_obj->file_scope     = atomic_fetch_add(&next_file_scope, 1);
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -12183,6 +12190,7 @@ async_file_open(task_type_t qtype, async_instance_t *aid, const char *name, unsi
         goto error;
     }
     async_obj->file_async_obj = async_obj;
+    async_obj->file_scope     = atomic_fetch_add(&next_file_scope, 1);
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -13621,6 +13629,7 @@ async_group_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_l
         goto error;
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
@@ -13939,6 +13948,7 @@ async_group_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc
         goto error;
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
@@ -15369,6 +15379,7 @@ async_link_create(task_type_t qtype, async_instance_t *aid, H5VL_link_create_arg
         goto error;
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
@@ -17148,6 +17159,7 @@ async_object_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
         goto error;
     }
     async_obj->file_async_obj = parent_obj->file_async_obj;
+    async_obj->file_scope     = parent_obj->file_scope;
     async_obj->is_col_meta    = parent_obj->is_col_meta;
     /* create a new task and insert into its file task list */
     if ((async_task = create_async_task()) == NULL) {
@@ -18843,6 +18855,7 @@ H5VL_async_get_wrap_ctx(const void *obj, void **wrap_ctx)
     new_wrap_ctx->under_vol_id = under_vol_id;
     H5Iinc_ref(new_wrap_ctx->under_vol_id);
     new_wrap_ctx->file_async_obj = o_async->file_async_obj;
+    new_wrap_ctx->file_scope     = o_async->file_scope;
 
     under_object = o_async->under_object;
     if (under_object) {
@@ -18885,6 +18898,7 @@ H5VL_async_wrap_object(void *obj, H5I_type_t obj_type, void *_wrap_ctx)
         }
 
         new_obj->file_async_obj = wrap_ctx->file_async_obj;
+        new_obj->file_scope     = wrap_ctx->file_scope;
     }
     else
         new_obj = NULL;
@@ -19026,6 +19040,8 @@ H5VL_async_attr_create(void *obj, const H5VL_loc_params_t *loc_params, const cha
                                 acpl_id, aapl_id, dxpl_id, req);
         if (under) {
             attr = H5VL_async_new_obj(under, o->under_vol_id);
+            if (attr)
+                attr->file_scope = o->file_scope;
 
             /* Check for async request */
             if (req && *req)
@@ -19069,6 +19085,8 @@ H5VL_async_attr_open(void *obj, const H5VL_loc_params_t *loc_params, const char 
         under = H5VLattr_open(o->under_object, loc_params, o->under_vol_id, name, aapl_id, dxpl_id, req);
         if (under) {
             attr = H5VL_async_new_obj(under, o->under_vol_id);
+            if (attr)
+                attr->file_scope = o->file_scope;
 
             /* Check for async request */
             if (req && *req)
@@ -19369,6 +19387,8 @@ H5VL_async_dataset_create(void *obj, const H5VL_loc_params_t *loc_params, const 
                                    space_id, dcpl_id, dapl_id, dxpl_id, req);
         if (under) {
             dset = H5VL_async_new_obj(under, o->under_vol_id);
+            if (dset)
+                dset->file_scope = o->file_scope;
 
             /* Check for async request */
             if (req && *req)
@@ -19416,6 +19436,8 @@ H5VL_async_dataset_open(void *obj, const H5VL_loc_params_t *loc_params, const ch
         under = H5VLdataset_open(o->under_object, loc_params, o->under_vol_id, name, dapl_id, dxpl_id, req);
         if (under) {
             dset = H5VL_async_new_obj(under, o->under_vol_id);
+            if (dset)
+                dset->file_scope = o->file_scope;
 
             /* Check for async request */
             if (req && *req)
@@ -19500,7 +19522,9 @@ H5VL_async_dataset_read(size_t count, void *dset[], hid_t mem_type_id[], hid_t m
         }
 #endif
 #endif
-        if (merged == 0) {
+        if (merged != 0)
+            return merged < 0 ? -1 : 0;
+        {
             // Not merged, regular async op
             if ((ret_value = async_dataset_read(async_instance_g, count, o, mem_type_id, mem_space_id,
                                                 file_space_id, plist_id, buf, req)) < 0) {
@@ -19580,7 +19604,9 @@ H5VL_async_dataset_write(size_t count, void *dset[], hid_t mem_type_id[], hid_t 
                 return -1;
         }
 #endif
-        if (merged == 0) {
+        if (merged != 0)
+            return merged < 0 ? -1 : 0;
+        {
             // Not merged, regular async op
             if ((ret_value = async_dataset_write(async_instance_g, count, o, mem_type_id, mem_space_id,
                                                  file_space_id, plist_id, buf, req)) < 0) {
@@ -19861,6 +19887,8 @@ H5VL_async_datatype_commit(void *obj, const H5VL_loc_params_t *loc_params, const
                                     tcpl_id, tapl_id, dxpl_id, req);
         if (under) {
             dt = H5VL_async_new_obj(under, o->under_vol_id);
+            if (dt)
+                dt->file_scope = o->file_scope;
 
             /* Check for async request */
             if (req && *req)
@@ -19905,6 +19933,8 @@ H5VL_async_datatype_open(void *obj, const H5VL_loc_params_t *loc_params, const c
         under = H5VLdatatype_open(o->under_object, loc_params, o->under_vol_id, name, tapl_id, dxpl_id, req);
         if (under) {
             dt = H5VL_async_new_obj(under, o->under_vol_id);
+            if (dt)
+                dt->file_scope = o->file_scope;
 
             /* Check for async request */
             if (req && *req)
@@ -20175,6 +20205,8 @@ H5VL_async_file_create(const char *name, unsigned flags, hid_t fcpl_id, hid_t fa
         under = H5VLfile_create(name, flags, fcpl_id, under_fapl_id, dxpl_id, req);
         if (under) {
             file = H5VL_async_new_obj(under, info->under_vol_id);
+            if (file)
+                file->file_scope = atomic_fetch_add(&next_file_scope, 1);
 
             /* Check for async request */
             if (req && *req)
@@ -20274,6 +20306,8 @@ H5VL_async_file_open(const char *name, unsigned flags, hid_t fapl_id, hid_t dxpl
         under = H5VLfile_open(name, flags, under_fapl_id, dxpl_id, req);
         if (under) {
             file = H5VL_async_new_obj(under, info->under_vol_id);
+            if (file)
+                file->file_scope = atomic_fetch_add(&next_file_scope, 1);
 
             /* Check for async request */
             if (req && *req)
@@ -20435,8 +20469,13 @@ H5VL_async_file_specific(void *file, H5VL_file_specific_args_t *args, hid_t dxpl
 
         if (args->op_type == H5VL_FILE_REOPEN) {
             /* Wrap reopened file struct pointer, if we reopened one */
-            if (ret_value >= 0 && *args->args.reopen.file)
-                *args->args.reopen.file = H5VL_async_new_obj(*args->args.reopen.file, under_vol_id);
+            if (ret_value >= 0 && *args->args.reopen.file) {
+                H5VL_async_t *reopened = H5VL_async_new_obj(*args->args.reopen.file, under_vol_id);
+                if (!reopened)
+                    return -1;
+                reopened->file_scope    = atomic_fetch_add(&next_file_scope, 1);
+                *args->args.reopen.file = reopened;
+            }
         } /* end else-if */
     }     /* end else */
 
@@ -20580,6 +20619,8 @@ H5VL_async_group_create(void *obj, const H5VL_loc_params_t *loc_params, const ch
                                  gapl_id, dxpl_id, req);
         if (under) {
             group = H5VL_async_new_obj(under, o->under_vol_id);
+            if (group)
+                group->file_scope = o->file_scope;
 
             /* Check for async request */
             if (req && *req)
@@ -20624,6 +20665,8 @@ H5VL_async_group_open(void *obj, const H5VL_loc_params_t *loc_params, const char
         under = H5VLgroup_open(o->under_object, loc_params, o->under_vol_id, name, gapl_id, dxpl_id, req);
         if (under) {
             group = H5VL_async_new_obj(under, o->under_vol_id);
+            if (group)
+                group->file_scope = o->file_scope;
 
             /* Check for async request */
             if (req && *req)
@@ -21201,6 +21244,8 @@ H5VL_async_object_open(void *obj, const H5VL_loc_params_t *loc_params, H5I_type_
         under = H5VLobject_open(o->under_object, loc_params, o->under_vol_id, opened_type, dxpl_id, req);
         if (under) {
             new_obj = H5VL_async_new_obj(under, o->under_vol_id);
+            if (new_obj)
+                new_obj->file_scope = o->file_scope;
 
             /* Check for async request */
             if (req && *req)
