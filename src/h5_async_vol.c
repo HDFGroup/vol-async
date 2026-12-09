@@ -148,6 +148,7 @@ typedef struct async_task_t {
     void *    h5_state;
     void *    h5_context;
     void (*func)(void *);
+    void (*free_args)(void *);
     void *                args;
     obj_op_type_t         op;
     struct H5VL_async_t * async_obj;
@@ -232,7 +233,7 @@ typedef struct async_instance_t {
     hid_t    under_vol_id;
 #ifdef ENABLE_WRITE_MEMCPY
     hsize_t max_mem;
-    hsize_t used_mem;
+    _Atomic(hsize_t) used_mem;
     hsize_t max_attr_size;
 #endif
 } async_instance_t;
@@ -278,8 +279,7 @@ typedef struct async_attr_write_args_t {
     hid_t  dxpl_id;
     void **req;
 #ifdef ENABLE_WRITE_MEMCPY
-    bool    free_buf;
-    hsize_t data_size;
+    hsize_t copied_bytes;
 #endif
 } async_attr_write_args_t;
 
@@ -355,8 +355,8 @@ typedef struct async_dataset_write_args_t {
     void **buf;
     void **req;
 #ifdef ENABLE_WRITE_MEMCPY
-    bool    free_buf;
-    hsize_t data_size;
+    bool   *owns_buf;
+    hsize_t copied_bytes;
 #endif
 } async_dataset_write_args_t;
 
@@ -1421,6 +1421,7 @@ async_instance_init(int backing_thread_count)
         aid->disable_implicit_nondrw = true;
 
 #ifdef ENABLE_WRITE_MEMCPY
+    atomic_init(&aid->used_mem, 0);
     // Get max memory allowed for async memcpy
     env_var = getenv("HDF5_ASYNC_MAX_MEM_MB");
     if (env_var && *env_var && atoi(env_var) > 0) {
@@ -2051,7 +2052,12 @@ release_async_task(async_task_t *task, const char *call_func)
 
     ABT_mutex_lock(task->task_mutex);
 
-    if (task->args)
+    if (task->args && task->free_args) {
+        if (task->h5_state)
+            H5VLfree_lib_state(task->h5_state);
+        task->free_args(task->args);
+    }
+    else
         free(task->args);
 
     if (ABT_eventual_free(&task->eventual) != ABT_SUCCESS) {
@@ -2341,8 +2347,6 @@ static herr_t
 add_task_to_queue(async_qhead_t *qhead, async_task_t *task, task_type_t task_type)
 {
     /* async_task_t *     task_elt; */
-    herr_t ret_val = 0;
-
     assert(qhead);
     assert(task);
 
@@ -2420,15 +2424,12 @@ add_task_to_queue(async_qhead_t *qhead, async_task_t *task, task_type_t task_typ
     func_log(__func__, "add task to queue");
     DL_APPEND(qhead->queue, task);
 
-    /* done: */
-    if (ABT_mutex_unlock(qhead->head_mutex) != ABT_SUCCESS) {
+    if (ABT_mutex_unlock(qhead->head_mutex) != ABT_SUCCESS)
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
-        ret_val = -1;
-    }
 
     func_leave(__func__);
 
-    return ret_val;
+    return 0;
 } // add_task_to_queue
 
 /**
@@ -5707,6 +5708,25 @@ error:
 } // End async_attr_read
 
 static void
+free_attr_write_args(void *data)
+{
+    async_attr_write_args_t *args = data;
+
+#ifdef ENABLE_WRITE_MEMCPY
+    if (args->copied_bytes) {
+        free(args->buf);
+        atomic_fetch_sub_explicit(&async_instance_g->used_mem, args->copied_bytes, memory_order_relaxed);
+    }
+#endif
+
+    if (args->mem_type_id > 0)
+        H5Tclose(args->mem_type_id);
+    if (args->dxpl_id > 0)
+        H5Pclose(args->dxpl_id);
+    free(args);
+}
+
+static void
 async_attr_write_fn(void *foo)
 {
     hbool_t                  acquired              = false;
@@ -5809,11 +5829,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    if (args->mem_type_id > 0)
-        H5Tclose(args->mem_type_id);
-    if (args->dxpl_id > 0)
-        H5Pclose(args->dxpl_id);
-    free(args);
+    free_attr_write_args(args);
     task->args = NULL;
 
     if (is_lock == 1) {
@@ -5825,13 +5841,6 @@ done:
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
     }
-
-#ifdef ENABLE_WRITE_MEMCPY
-    if (args->free_buf && args->buf) {
-        free(args->buf);
-        async_instance_g->used_mem -= args->data_size;
-    }
-#endif
 
 #ifdef ENABLE_TIMING
     task->end_time = clock();
@@ -5848,7 +5857,11 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
     async_task_t *           async_task  = NULL;
     async_attr_write_args_t *args        = NULL;
     bool                     lock_parent = false;
-    bool                     is_blocking = false;
+    bool                     is_blocking = req == NULL;
+    bool                     queued      = false;
+    H5VL_async_t *           new_req     = NULL;
+    task_type_t              task_type;
+    bool                     prev_push_state = aid->start_abt_push;
     hbool_t                  acquired    = false;
     unsigned int             mutex_count = 1;
 
@@ -5857,8 +5870,6 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
     assert(aid);
     assert(parent_obj);
     assert(parent_obj->magic == ASYNC_MAGIC);
-
-    async_instance_g->prev_push_state = async_instance_g->start_abt_push;
 
     if ((args = (async_attr_write_args_t *)calloc(1, sizeof(async_attr_write_args_t))) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
@@ -5870,31 +5881,19 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
         goto error;
     }
 
+    async_task->args      = args;
+    async_task->free_args = free_attr_write_args;
+
     args->attr = parent_obj->under_object;
-    if (mem_type_id > 0)
-        args->mem_type_id = H5Tcopy(mem_type_id);
-    if (dxpl_id > 0)
-        args->dxpl_id = H5Pcopy(dxpl_id);
+    if (mem_type_id > 0 && (args->mem_type_id = H5Tcopy(mem_type_id)) < 0)
+        goto error;
+    if (dxpl_id > 0 && (args->dxpl_id = H5Pcopy(dxpl_id)) < 0)
+        goto error;
     args->req = req;
 
 #ifdef ENABLE_TIMING
     async_task->create_time = clock();
 #endif
-    if (req) {
-        H5VL_async_t *new_req;
-        if ((new_req = H5VL_async_new_obj(NULL, parent_obj->under_vol_id)) == NULL) {
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
-            goto error;
-        }
-        set_request_task(new_req, async_task);
-        /* new_req->under_object = new_req; */
-        new_req->file_async_obj = parent_obj->file_async_obj;
-        *req                    = (void *)new_req;
-    }
-    else {
-        is_blocking                      = true;
-        async_instance_g->start_abt_push = true;
-    }
 
 #ifdef ENABLE_WRITE_MEMCPY
     if (parent_obj->data_size == 0) {
@@ -5906,11 +5905,10 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
     }
     if (NULL == (args->buf = malloc(parent_obj->data_size))) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s malloc failed!\n", __func__);
-        goto done;
+        goto error;
     }
-    async_instance_g->used_mem += parent_obj->data_size;
-    args->data_size = parent_obj->data_size;
-    args->free_buf  = true;
+    args->copied_bytes = parent_obj->data_size;
+    atomic_fetch_add_explicit(&aid->used_mem, args->copied_bytes, memory_order_relaxed);
     /* fprintf(fout_g, "  [ASYNC VOL DBG] %s attr write size %lu\n", __func__, parent_obj->data_size); */
     memcpy(args->buf, buf, parent_obj->data_size);
 #else
@@ -5920,11 +5918,19 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
     // Retrieve current library state
     if (H5VLretrieve_lib_state(&async_task->h5_state) < 0) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5VLretrieve_lib_state failed\n", __func__);
-        goto done;
+        goto error;
     }
 
+    if (req) {
+        if ((new_req = H5VL_async_new_obj(NULL, parent_obj->under_vol_id)) == NULL)
+            goto error;
+        set_request_task(new_req, async_task);
+        new_req->file_async_obj = parent_obj->file_async_obj;
+    }
+    else
+        aid->start_abt_push = true;
+
     async_task->func         = async_attr_write_fn;
-    async_task->args         = args;
     async_task->op           = WRITE;
     async_task->under_vol_id = parent_obj->under_vol_id;
     async_task->async_obj    = parent_obj;
@@ -5950,25 +5956,24 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
         func_log_int1(__func__, "acquired global lock, count", mutex_count);
     }
 
-    parent_obj->task_cnt++;
-    /* Check if its parent has valid object */
-    if (NULL == parent_obj->under_object) {
-        if (NULL != parent_obj->create_task) {
-            add_task_to_queue(&aid->qhead, async_task, DEPENDENT);
-        }
-        else {
+    if (!parent_obj->under_object) {
+        if (!parent_obj->create_task) {
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s parent task not created\n", __func__);
             goto error;
         }
+        task_type = DEPENDENT;
     }
-    else {
-        if (NULL == req)
-            add_task_to_queue(&aid->qhead, async_task, ISOLATED);
-        else if (async_task->async_obj->is_col_meta == true)
-            add_task_to_queue(&aid->qhead, async_task, COLLECTIVE);
-        else
-            add_task_to_queue(&aid->qhead, async_task, REGULAR);
-    }
+    else if (!req)
+        task_type = ISOLATED;
+    else if (parent_obj->is_col_meta)
+        task_type = COLLECTIVE;
+    else
+        task_type = REGULAR;
+
+    if (add_task_to_queue(&aid->qhead, async_task, task_type) < 0)
+        goto error;
+    queued = true;
+    parent_obj->task_cnt++;
 
     if (ABT_mutex_unlock(parent_obj->obj_mutex) != ABT_SUCCESS) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
@@ -5985,26 +5990,25 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
             goto error;
     }
 
-    // Restore async operation state
-    async_instance_g->start_abt_push = async_instance_g->prev_push_state;
+    if (req)
+        *req = new_req;
+    aid->start_abt_push = prev_push_state;
 
     func_leave(__func__);
-
-done:
     return 0;
+
 error:
     fprintf(fout_g, "  [ASYNC VOL ERROR] %s\n", __func__);
-    // Restore async operation state
-    async_instance_g->start_abt_push = async_instance_g->prev_push_state;
-
-    if (lock_parent) {
-        if (ABT_mutex_unlock(parent_obj->obj_mutex) != ABT_SUCCESS)
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
-    }
-    if (async_task && async_task->args) {
-        free(async_task->args);
+    aid->start_abt_push = prev_push_state;
+    if (lock_parent)
+        ABT_mutex_unlock(parent_obj->obj_mutex);
+    if (new_req)
+        H5VL_async_free_obj(new_req, __func__);
+    if (!queued) {
         if (async_task)
-            async_task->args = NULL;
+            release_async_task(async_task, __func__);
+        else if (args)
+            free_attr_write_args(args);
     }
     return -1;
 } // End async_attr_write
@@ -8306,6 +8310,42 @@ is_contig_memspace(hid_t memspace)
 #endif
 
 static void
+free_dataset_write_args(void *data)
+{
+    async_dataset_write_args_t *args = data;
+
+#ifdef ENABLE_WRITE_MEMCPY
+    if (args->owns_buf) {
+        for (size_t i = 0; i < args->count; i++)
+            if (args->owns_buf[i])
+                free(args->buf[i]);
+        free(args->owns_buf);
+    }
+    if (args->copied_bytes)
+        atomic_fetch_sub_explicit(&async_instance_g->used_mem, args->copied_bytes, memory_order_relaxed);
+#endif
+
+    for (size_t i = 0; i < args->count; i++) {
+        if (args->mem_type_id && args->mem_type_id[i] > 0)
+            H5Tclose(args->mem_type_id[i]);
+        if (args->mem_space_id && args->mem_space_id[i] > H5S_PLIST &&
+            args->mem_space_id[i] < H5S_UNLIMITED)
+            H5Sclose(args->mem_space_id[i]);
+        if (args->file_space_id && args->file_space_id[i] > H5S_PLIST &&
+            args->file_space_id[i] < H5S_UNLIMITED)
+            H5Sclose(args->file_space_id[i]);
+    }
+    if (args->plist_id > 0)
+        H5Pclose(args->plist_id);
+    free(args->dset);
+    free(args->buf);
+    free(args->mem_type_id);
+    free(args->mem_space_id);
+    free(args->file_space_id);
+    free(args);
+}
+
+static void
 async_dataset_write_fn(void *foo)
 {
     hbool_t                     acquired      = false;
@@ -8421,34 +8461,8 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    for (size_t i = 0; i < args->count; i++) {
-        if (args->mem_type_id[i] > 0)
-            H5Tclose(args->mem_type_id[i]);
-        if (args->mem_space_id[i] > H5S_PLIST && args->mem_space_id[i] < H5S_UNLIMITED)
-            H5Sclose(args->mem_space_id[i]);
-        if (args->file_space_id[i] > H5S_PLIST && args->file_space_id[i] < H5S_UNLIMITED)
-            H5Sclose(args->file_space_id[i]);
-    }
-    if (args->mem_type_id) {
-        free(args->mem_type_id);
-        args->mem_type_id = NULL;
-    }
-    if (args->mem_space_id) {
-        free(args->mem_space_id);
-        args->mem_space_id = NULL;
-    }
-    if (args->file_space_id) {
-        free(args->file_space_id);
-        args->file_space_id = NULL;
-    }
-    if (args->plist_id > 0) {
-        H5Pclose(args->plist_id);
-        args->plist_id = 0;
-    }
-    if (args->dset) {
-        free(args->dset);
-        args->dset = NULL;
-    }
+    free_dataset_write_args(args);
+    task->args = NULL;
 
     if (is_lock == 1) {
         if (ABT_mutex_unlock(task->async_obj->obj_mutex) != ABT_SUCCESS)
@@ -8459,20 +8473,6 @@ done:
 
     if (acquired == true && H5TSmutex_release(&mutex_count) < 0) {
         fprintf(fout_g, "  [      ABT ERROR] %s H5TSmutex_release failed\n", __func__);
-    }
-
-#ifdef ENABLE_WRITE_MEMCPY
-    if (args->free_buf && args->buf) {
-        for (size_t i = 0; i < args->count; i++) {
-            free(args->buf[i]);
-            async_instance_g->used_mem -= args->data_size;
-        }
-        func_log(__func__, "released dset memcpy");
-    }
-#endif
-    if (task->args) {
-        free(task->args);
-        task->args = NULL;
     }
 
 #ifdef ENABLE_TIMING
@@ -8490,10 +8490,13 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
     async_task_t *              async_task  = NULL;
     async_dataset_write_args_t *args        = NULL;
     bool                        lock_parent = false;
-    bool                        is_blocking = false;
+    bool                        is_blocking = req == NULL;
+    bool                        queued      = false;
+    H5VL_async_t *              new_req     = NULL;
+    task_type_t                 task_type;
     hbool_t                     acquired    = false;
     unsigned int                mutex_count = 1;
-    bool                        prev_push_state;
+    bool                        prev_push_state = aid->start_abt_push;
 #ifdef MPI_VERSION
     H5FD_mpio_xfer_t xfer_mode = H5FD_MPIO_INDEPENDENT;
 #endif
@@ -8515,8 +8518,6 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
         /*     goto error; */
     }
 
-    prev_push_state = aid->start_abt_push;
-
     if ((args = (async_dataset_write_args_t *)calloc(1, sizeof(async_dataset_write_args_t))) == NULL) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with calloc\n", __func__);
         goto error;
@@ -8530,11 +8531,18 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
 #ifdef ENABLE_TIMING
     async_task->create_time = clock();
 #endif
+    async_task->args      = args;
+    async_task->free_args = free_dataset_write_args;
+    args->count           = count;
+
     args->dset          = (void **)calloc(count, sizeof(void *));
     args->buf           = (void **)calloc(count, sizeof(void *));
     args->mem_type_id   = (hid_t *)calloc(count, sizeof(hid_t));
     args->mem_space_id  = (hid_t *)calloc(count, sizeof(hid_t));
     args->file_space_id = (hid_t *)calloc(count, sizeof(hid_t));
+    if (!args->dset || !args->buf || !args->mem_type_id || !args->mem_space_id || !args->file_space_id)
+        goto error;
+
     for (size_t i = 0; i < count; i++) {
         args->dset[i] = parent_obj[i]->under_object;
         if (mem_type_id[i] > 0)
@@ -8549,14 +8557,19 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
             args->file_space_id[i] = H5Scopy(file_space_id[i]);
         else
             args->file_space_id[i] = file_space_id[i];
+        if (args->mem_type_id[i] < 0 || args->mem_space_id[i] < 0 || args->file_space_id[i] < 0)
+            goto error;
         args->buf[i] = (void *)buf[i];
     }
-    if (plist_id > 0)
-        args->plist_id = H5Pcopy(plist_id);
-    args->req   = req;
-    args->count = count;
+    if (plist_id > 0 && (args->plist_id = H5Pcopy(plist_id)) < 0)
+        goto error;
+    args->req = req;
 
 #ifdef ENABLE_WRITE_MEMCPY
+    args->owns_buf = calloc(count, sizeof(*args->owns_buf));
+    if (!args->owns_buf)
+        goto error;
+
     hsize_t buf_size = 0;
     for (size_t i = 0; i < count; i++) {
         func_log_int1(__func__, "start write memcpy iter", i);
@@ -8575,10 +8588,14 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
         // Get available system memory
         hsize_t avail_mem = (hsize_t)get_avphys_pages() * sysconf(_SC_PAGESIZE);
         func_log_uint64_1(__func__, "system available memory bytes", avail_mem);
-        func_log_uint64_1(__func__, "vol-async   used memory bytes", async_instance_g->used_mem);
+        hsize_t used_mem = atomic_load_explicit(&aid->used_mem, memory_order_relaxed);
+        func_log_uint64_1(__func__, "vol-async   used memory bytes", used_mem);
         func_log_uint64_1(__func__, "vol-async    max memory bytes", async_instance_g->max_mem);
 
-        if (async_instance_g->used_mem + buf_size > async_instance_g->max_mem) {
+        if (buf_size == 0)
+            continue;
+
+        if (used_mem > aid->max_mem || buf_size > aid->max_mem - used_mem) {
             is_blocking = true;
             fprintf(fout_g,
                     "  [      ABT INFO] %d write size %lu larger than async memory limit %lu, switch to "
@@ -8592,71 +8609,67 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
                     "synchronous write\n",
                     async_instance_g->mpi_rank, buf_size, avail_mem);
         }
-        else if (buf_size > 0) {
+        else {
             func_log_uint64_1(__func__, "allocate  double memory bytes", buf_size);
-            if (NULL == (args->buf[i] = malloc(buf_size))) {
+            void *copy = malloc(buf_size);
+            if (!copy) {
                 fprintf(fout_g, "  [ASYNC VOL ERROR] %s malloc failed!\n", __func__);
-                goto done;
+                goto error;
             }
-            async_instance_g->used_mem += buf_size;
-            args->free_buf = true;
-            args->data_size += buf_size;
+            args->buf[i] = copy;
+            args->owns_buf[i] = true;
+            args->copied_bytes += buf_size;
+            atomic_fetch_add_explicit(&aid->used_mem, buf_size, memory_order_relaxed);
 
             // If is contiguous space, no need to go through gather process as it can be costly
             if (1 != is_contig_memspace(mem_space_id[i])) {
                 func_log(__func__, "memspace is not contiguous, need H5Dgather");
-                if (H5Dgather(mem_space_id[i], buf[i], mem_type_id[i], buf_size, args->buf[i], NULL, NULL) <
-                    0)
-                    fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5Dgather failed!\n", __func__);
+                if (H5Dgather(mem_space_id[i], buf[i], mem_type_id[i], buf_size, copy, NULL, NULL) < 0)
+                    goto error;
 
                 hsize_t elem_size = H5Tget_size(mem_type_id[i]);
                 if (elem_size == 0)
                     elem_size = 1;
                 hsize_t n_elem = (hsize_t)(buf_size / elem_size);
-                if (args->mem_space_id[i] > 0)
+                hid_t packed_space = H5Screate_simple(1, &n_elem, NULL);
+                if (packed_space < 0)
+                    goto error;
+                if (args->mem_space_id[i] > H5S_PLIST && args->mem_space_id[i] < H5S_UNLIMITED)
                     H5Sclose(args->mem_space_id[i]);
-                args->mem_space_id[i] = H5Screate_simple(1, &n_elem, NULL);
+                args->mem_space_id[i] = packed_space;
             }
             else {
                 func_log(__func__, "memspace contiguous, memcpy directly");
                 memcpy(args->buf[i], buf[i], buf_size);
             }
         }
-        else {
-            func_log(__func__, "write size is 0, no memcpy");
-        }
         func_log_int1(__func__, "end write memcpy iter", i);
     }
 #endif
 
     if (req) {
-        H5VL_async_t *new_req;
         if ((new_req = H5VL_async_new_obj(NULL, parent_obj[0]->under_vol_id)) == NULL) {
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s with request object calloc\n", __func__);
             goto error;
         }
         set_request_task(new_req, async_task);
-        /* new_req->under_object = new_req; */
         new_req->file_async_obj = parent_obj[0]->file_async_obj;
-        *req                    = (void *)new_req;
     }
-    // Comment out the code below to allow implicit mode async dset write
-    else
-        is_blocking = true;
 
     // Retrieve current library state
     if (H5VLretrieve_lib_state(&async_task->h5_state) < 0) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5VLretrieve_lib_state failed\n", __func__);
-        goto done;
+        goto error;
     }
 
     async_task->func         = async_dataset_write_fn;
-    async_task->args         = args;
     async_task->op           = WRITE;
     async_task->under_vol_id = parent_obj[0]->under_vol_id;
     async_task->async_obj    = parent_obj[0];
     async_task->parent_obj   = parent_obj[0];
-    async_task->parent_objs  = (struct H5VL_async_t **)calloc(count, sizeof(struct H5VL_async_t *));
+    async_task->parent_objs  = calloc(count, sizeof(*async_task->parent_objs));
+    if (!async_task->parent_objs)
+        goto error;
     for (size_t i = 0; i < count; i++)
         async_task->parent_objs[i] = parent_obj[i];
 
@@ -8680,40 +8693,25 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
         func_log_int1(__func__, "acquired global lock, count", mutex_count);
     }
 
-    parent_obj[0]->task_cnt++;
+    if (!parent_obj[0]->under_object && !parent_obj[0]->create_task) {
+        fprintf(fout_g, "  [ASYNC VOL ERROR] %s parent task not created\n", __func__);
+        goto error;
+    }
 
-    // A write can block even with a request when the copy budget is exhausted.
-    // Let predecessor tasks dispatch queued work while the caller waits.
+    task_type = parent_obj[0]->under_object ? REGULAR : DEPENDENT;
+#ifdef MPI_VERSION
+    H5Pget_dxpl_mpio(plist_id, &xfer_mode);
+    if (xfer_mode == H5FD_MPIO_COLLECTIVE)
+        task_type = COLLECTIVE;
+#endif
+
     if (is_blocking)
         aid->start_abt_push = true;
 
-#ifdef MPI_VERSION
-    H5Pget_dxpl_mpio(plist_id, &xfer_mode);
-#endif
-
-    /* Check if its parent has valid object */
-    if (NULL == parent_obj[0]->under_object) {
-        if (NULL != parent_obj[0]->create_task) {
-#ifdef MPI_VERSION
-            if (xfer_mode == H5FD_MPIO_COLLECTIVE)
-                add_task_to_queue(&aid->qhead, async_task, COLLECTIVE);
-            else
-#endif
-                add_task_to_queue(&aid->qhead, async_task, DEPENDENT);
-        }
-        else {
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s parent task not created\n", __func__);
-            goto error;
-        }
-    }
-    else {
-#ifdef MPI_VERSION
-        if (xfer_mode == H5FD_MPIO_COLLECTIVE)
-            add_task_to_queue(&aid->qhead, async_task, COLLECTIVE);
-        else
-#endif
-            add_task_to_queue(&aid->qhead, async_task, REGULAR);
-    }
+    if (add_task_to_queue(&aid->qhead, async_task, task_type) < 0)
+        goto error;
+    queued = true;
+    parent_obj[0]->task_cnt++;
 
     if (ABT_mutex_unlock(parent_obj[0]->obj_mutex) != ABT_SUCCESS) {
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
@@ -8729,52 +8727,28 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
             goto error;
     }
 
-    // Restore async operation state
+    if (req)
+        *req = new_req;
     if (is_blocking)
         aid->start_abt_push = prev_push_state;
 
     func_leave(__func__);
-
-done:
     return 0;
+
 error:
     fprintf(fout_g, "  [ASYNC VOL ERROR] %s\n", __func__);
-    // Restore async operation state
     if (is_blocking)
         aid->start_abt_push = prev_push_state;
-
-    if (lock_parent) {
-        if (ABT_mutex_unlock(parent_obj[0]->obj_mutex) != ABT_SUCCESS)
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
+    if (lock_parent)
+        ABT_mutex_unlock(parent_obj[0]->obj_mutex);
+    if (new_req)
+        H5VL_async_free_obj(new_req, __func__);
+    if (!queued) {
+        if (async_task)
+            release_async_task(async_task, __func__);
+        else if (args)
+            free_dataset_write_args(args);
     }
-    if (async_task && async_task->args) {
-        for (size_t i = 0; i < count; i++) {
-            if (args->mem_type_id && args->mem_type_id[i] > 0)
-                H5Tclose(args->mem_type_id[i]);
-            if (args->mem_space_id && args->mem_space_id[i] > H5S_PLIST &&
-                args->mem_space_id[i] < H5S_UNLIMITED)
-                H5Sclose(args->mem_space_id[i]);
-            if (args->file_space_id && args->file_space_id[i] > H5S_PLIST &&
-                args->file_space_id[i] < H5S_UNLIMITED)
-                H5Sclose(args->file_space_id[i]);
-        }
-        if (args->plist_id > 0)
-            H5Pclose(args->plist_id);
-
-        if (args->dset)
-            free(args->dset);
-        if (args->buf)
-            free(args->buf);
-        if (args->mem_type_id)
-            free(mem_type_id);
-        if (args->mem_space_id)
-            free(mem_space_id);
-        if (args->file_space_id)
-            free(file_space_id);
-        free(args);
-    }
-    if (async_task)
-        async_task->args = NULL;
     return -1;
 } // End async_dataset_write
 
@@ -8812,7 +8786,7 @@ async_dataset_write_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_as
         if (is_first == 0 && task_elt == aid->qhead.queue)
             break;
 
-        if (task_elt->type != COLLECTIVE)
+        if (task_elt->type != COLLECTIVE || task_elt->is_done || task_elt->in_abt_pool)
             continue;
 
         // Must be same file and a dset write task
@@ -8829,6 +8803,13 @@ async_dataset_write_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_as
                     continue;
                 }
             }
+
+#ifdef ENABLE_WRITE_MEMCPY
+            bool *owns_buf = realloc(iter_args->owns_buf, total_cnt * sizeof(*owns_buf));
+            if (!owns_buf)
+                break;
+            iter_args->owns_buf = owns_buf;
+#endif
 
             // Realloc and fill the args with current write
             iter_args->dset          = (void **)realloc(iter_args->dset, total_cnt * sizeof(void *));
@@ -8849,6 +8830,9 @@ async_dataset_write_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_as
                 else
                     iter_args->file_space_id[i] = file_space_id[i - iter_cnt];
                 iter_args->buf[i] = (void *)buf[i - iter_cnt];
+#ifdef ENABLE_WRITE_MEMCPY
+                iter_args->owns_buf[i] = false;
+#endif
             }
             // Replace with the new req
             // TODO: what to do with old req?
@@ -8863,12 +8847,13 @@ async_dataset_write_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_as
 #ifdef ENABLE_WRITE_MEMCPY
             hsize_t buf_size = 0;
             for (size_t i = iter_cnt; i < total_cnt; i++) {
-                if (parent_obj[i]->data_size > 0 &&
+                size_t incoming = i - iter_cnt;
+                if (parent_obj[incoming]->data_size > 0 &&
                     (iter_args->file_space_id[i] == H5S_ALL || iter_args->mem_space_id[i] == H5S_ALL)) {
-                    buf_size = parent_obj[i]->data_size;
+                    buf_size = parent_obj[incoming]->data_size;
                 }
                 else {
-                    buf_size = H5Tget_size(mem_type_id[i]) * H5Sget_select_npoints(mem_space_id[i]);
+                    buf_size = H5Tget_size(mem_type_id[incoming]) * H5Sget_select_npoints(mem_space_id[incoming]);
 #ifdef ENABLE_DBG_MSG
                     if (buf_size == 0)
                         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with getting dataset size\n", __func__);
@@ -8880,7 +8865,11 @@ async_dataset_write_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_as
                 // Get available system memory
                 hsize_t avail_mem = (hsize_t)get_avphys_pages() * sysconf(_SC_PAGESIZE);
 
-                if (async_instance_g->used_mem + buf_size > async_instance_g->max_mem) {
+                hsize_t used_mem = atomic_load_explicit(&aid->used_mem, memory_order_relaxed);
+                if (buf_size == 0)
+                    continue;
+
+                if (used_mem > aid->max_mem || buf_size > aid->max_mem - used_mem) {
                     fprintf(fout_g,
                             "  [      ABT INFO] %d write size %lu larger than async memory limit "
                             "%lu, switch to "
@@ -8894,22 +8883,24 @@ async_dataset_write_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_as
                             "synchronous write\n",
                             async_instance_g->mpi_rank, buf_size, avail_mem);
                 }
-                else if (buf_size > 0) {
-                    if (NULL == (iter_args->buf[i] = malloc(buf_size))) {
+                else {
+                    void *copy = malloc(buf_size);
+                    if (!copy) {
                         fprintf(fout_g, "  [ASYNC VOL ERROR] %s malloc failed!\n", __func__);
-                        goto done;
+                        continue;
                     }
-                    async_instance_g->used_mem += buf_size;
-                    iter_args->free_buf = true;
-                    iter_args->data_size += buf_size;
+                    iter_args->buf[i] = copy;
+                    iter_args->owns_buf[i] = true;
+                    iter_args->copied_bytes += buf_size;
+                    atomic_fetch_add_explicit(&aid->used_mem, buf_size, memory_order_relaxed);
 
                     // If is contiguous space, no need to go through gather process as it can be
                     // costly
-                    if (1 != is_contig_memspace(mem_space_id[i])) {
+                    if (1 != is_contig_memspace(mem_space_id[incoming])) {
                         /* fprintf(fout_g,"  [ASYNC VOL LOG] %s will gather!\n", __func__); */
-                        H5Dgather(mem_space_id[i], buf[i], mem_type_id[i], buf_size, iter_args->buf[i], NULL,
+                        H5Dgather(mem_space_id[incoming], buf[incoming], mem_type_id[incoming], buf_size, iter_args->buf[i], NULL,
                                   NULL);
-                        hsize_t elem_size = H5Tget_size(mem_type_id[i]);
+                        hsize_t elem_size = H5Tget_size(mem_type_id[incoming]);
                         if (elem_size == 0)
                             elem_size = 1;
                         hsize_t n_elem = (hsize_t)(buf_size / elem_size);
@@ -8918,7 +8909,7 @@ async_dataset_write_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_as
                         iter_args->mem_space_id[i] = H5Screate_simple(1, &n_elem, NULL);
                     }
                     else {
-                        memcpy(iter_args->buf[i], buf[i], buf_size);
+                        memcpy(iter_args->buf[i], buf[incoming], buf_size);
                     }
                 }
             }
@@ -19627,7 +19618,7 @@ H5VL_async_dataset_write(size_t count, void *dset[], hid_t mem_type_id[], hid_t 
     void *         obj_local;        /* Local buffer for obj */
     void **        obj = &obj_local; /* Array of object pointers */
     size_t         i;
-    herr_t         ret_value;
+    herr_t         ret_value = 0;
     int            merged = 0;
 #ifdef MPI_VERSION
     H5FD_mpio_xfer_t xfer_mode;
@@ -19675,7 +19666,7 @@ H5VL_async_dataset_write(size_t count, void *dset[], hid_t mem_type_id[], hid_t 
             if ((merged = async_dataset_write_merge_mdset_col(async_instance_g, count, o, mem_type_id,
                                                               mem_space_id, file_space_id, plist_id, buf,
                                                               req)) < 0)
-                fprintf(fout_g, "  [ASYNC VOL ERROR] with async_dataset_write_merge_mdset_col\n");
+                return -1;
         }
 #endif
 #endif

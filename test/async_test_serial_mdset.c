@@ -12,11 +12,12 @@ int
 main(int argc, char *argv[])
 {
     hid_t       file_id, grp_id, dset_ids[2], fspace_id[2], mspace_id[2], mem_type_ids[2];
+    hid_t       empty_space = H5I_INVALID_HID;
     hsize_t     ds_size[2] = {DIMLEN, DIMLEN};
     herr_t      status;
     hbool_t     op_failed;
     size_t      num_in_progress;
-    int *       write_buf[2], *read_buf[2];
+    int *       write_buf[2] = {NULL, NULL}, *read_buf[2] = {NULL, NULL};
     int         i, ret = 0;
     const char *file_name = "async_test_serial.h5";
     const char *grp_name  = "Group";
@@ -98,6 +99,32 @@ main(int argc, char *argv[])
     if (print_dbg_msg)
         fprintf(stderr, "H5Dwrite multi done\n");
 
+    /* Finish the initial write before changing the caller-owned buffers. */
+    if (H5ESwait(es_id, H5ES_WAIT_FOREVER, &num_in_progress, &op_failed) < 0 ||
+        num_in_progress || op_failed) {
+        ret = -1;
+        goto done;
+    }
+
+    /* The first dataset supplies data. The second participates with an empty selection. */
+    empty_space = H5Scopy(fspace_id[1]);
+    if (empty_space < 0 || H5Sselect_none(empty_space) < 0) {
+        ret = -1;
+        goto done;
+    }
+    hid_t mixed_mem_space[2]  = {H5S_ALL, empty_space};
+    hid_t mixed_file_space[2] = {fspace_id[0], empty_space};
+    for (i = 0; i < DIMLEN * DIMLEN; ++i) {
+        write_buf[0][i] = i + 100;
+        write_buf[1][i] = -1;
+    }
+    if (H5Dwrite_multi_async(2, dset_ids, mem_type_ids, mixed_mem_space, mixed_file_space,
+                            H5P_DEFAULT, (const void **)write_buf, es_id) < 0) {
+        fprintf(stderr, "Error with mixed-selection dataset write\n");
+        ret = -1;
+        goto done;
+    }
+
     if (print_dbg_msg)
         fprintf(stderr, "H5Dread multi start\n");
     status = H5Dread_multi_async(2, dset_ids, mem_type_ids, mspace_id, fspace_id, H5P_DEFAULT,
@@ -113,7 +140,7 @@ main(int argc, char *argv[])
         fprintf(stderr, "H5ESwait start\n");
 
     status = H5ESwait(es_id, H5ES_WAIT_FOREVER, &num_in_progress, &op_failed);
-    if (status < 0) {
+    if (status < 0 || num_in_progress || op_failed) {
         fprintf(stderr, "Error with H5ESwait\n");
         ret = -1;
         goto done;
@@ -123,8 +150,8 @@ main(int argc, char *argv[])
 
     // Verify read data
     for (i = 0; i < DIMLEN * DIMLEN; ++i) {
-        if (read_buf[0][i] != i || read_buf[1][i] != 2 * i) {
-            fprintf(stderr, "Error with dset 0 read %d/%d %d/%d\n", read_buf[0][i], i, read_buf[1][i], i * 2);
+        if (read_buf[0][i] != i + 100 || read_buf[1][i] != 2 * i) {
+            fprintf(stderr, "Error with dset 0 read %d/%d %d/%d\n", read_buf[0][i], i + 100, read_buf[1][i], i * 2);
             ret = -1;
             break;
         }
@@ -142,6 +169,8 @@ main(int argc, char *argv[])
     H5Fclose(file_id);
 
 done:
+    if (empty_space >= 0)
+        H5Sclose(empty_space);
     if (write_buf[0] != NULL)
         free(write_buf[0]);
     if (write_buf[1] != NULL)
