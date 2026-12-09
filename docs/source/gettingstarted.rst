@@ -250,6 +250,10 @@ Although it is listed as optional, it is highly recommended to integrate the asy
     H5free_memory(err_info.app_func_name);
 
 
+Collective dataset I/O preserves the application's call boundaries across MPI
+ranks. Use the HDF5 multi-dataset APIs to group reads or writes explicitly.
+The connector queues each such group as one operation.
+
 5. (Optional) Async VOL double buffering
 
 Applications may choose to have async VOL to manage the write buffer consistency. When enabled, async VOL will automatically makes a memory copy of the buffer for data writes. This increases the runtime memory usage but relieves the burden for the application to manage the double buffering. The copy is automatically freed after the background asynchronous write completes.

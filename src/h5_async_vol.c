@@ -64,7 +64,6 @@ works, and perform publicly and display publicly, and to permit others to do so.
 /* Macros */
 /**********/
 /* Experimental feature to merge dset R/W to multi-dset R/W */
-/* #define ENABLE_MERGE_DSET 1 */
 
 /* Whether to display log message when callback is invoked */
 /* (Uncomment to enable) */
@@ -2040,13 +2039,9 @@ retain_async_task(async_task_t *task)
     atomic_fetch_add(&task->ref_count, 1);
 }
 
-/* Drop a task reference from an HDF5 context without holding the queue lock. */
 static void
-release_async_task(async_task_t *task, const char *call_func)
+destroy_unreferenced_task(async_task_t *task, async_task_t **pending, const char *call_func)
 {
-    if (atomic_fetch_sub(&task->ref_count, 1) != 1)
-        return;
-
     func_enter(__func__, call_func);
 
     assert(task->magic == TASK_MAGIC);
@@ -2071,9 +2066,13 @@ release_async_task(async_task_t *task, const char *call_func)
         ABT_mutex_unlock(task->task_mutex);
         return;
     }
-    /* if (task->children) free(task->children); */
-    for (int i = 0; i < task->n_dep; i++)
-        release_async_task(task->dep_tasks[i], call_func);
+    for (int i = 0; i < task->n_dep; i++) {
+        async_task_t *parent = task->dep_tasks[i];
+        if (atomic_fetch_sub(&parent->ref_count, 1) == 1) {
+            parent->visit_next = *pending;
+            *pending           = parent;
+        }
+    }
     free(task->dep_tasks);
 
     if (task->err_stack != 0)
@@ -2096,6 +2095,21 @@ release_async_task(async_task_t *task, const char *call_func)
 
     func_leave(__func__);
     return;
+}
+
+/* Last-reference tasks are private to this worklist. Release long dependency
+ * chains without consuming the worker's call stack or allocating memory. */
+static void
+release_async_task(async_task_t *task, const char *call_func)
+{
+    if (atomic_fetch_sub(&task->ref_count, 1) != 1)
+        return;
+    task->visit_next = NULL;
+    while (task) {
+        async_task_t *pending = task->visit_next;
+        destroy_unreferenced_task(task, &pending, call_func);
+        task = pending;
+    }
 }
 
 static void async_file_close_fn(void *foo);
@@ -8213,111 +8227,6 @@ error:
     return -1;
 } // End async_dataset_read
 
-#ifdef ENABLE_MERGE_DSET
-static herr_t
-async_dataset_read_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_async_t **parent_obj,
-                                   hid_t mem_type_id[], hid_t mem_space_id[], hid_t file_space_id[],
-                                   hid_t plist_id, void *buf[], void **req)
-{
-
-    async_task_t *             task_elt;
-    async_dataset_read_args_t *iter_args  = NULL;
-    int                        found_task = 0, iter_cnt = 0, total_cnt = 0;
-
-    func_enter(__func__, NULL);
-
-    assert(aid);
-    assert(parent_obj);
-    assert(parent_obj[0]->magic == ASYNC_MAGIC);
-
-    if (NULL == aid->qhead.queue) {
-        func_log(__func__, "qhead->queue is NULL");
-        goto done;
-    }
-
-    if (ABT_mutex_lock(aid->qhead.head_mutex) != ABT_SUCCESS) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_lock\n", __func__);
-        return -1;
-    }
-
-    for (task_elt = aid->qhead.queue ? aid->qhead.queue->prev : NULL; task_elt;
-         task_elt = task_elt == aid->qhead.queue ? NULL : task_elt->prev) {
-        if (task_elt->type != COLLECTIVE || task_elt->is_done || task_elt->in_abt_pool)
-            continue;
-
-        // Must be same file and a dset read task
-        if (task_elt->file_scope == parent_obj[0]->file_scope && task_elt->func == async_dataset_read_fn) {
-            // append current read to existing multi dset read
-            iter_args = task_elt->args;
-            iter_cnt  = iter_args->count;
-            total_cnt = iter_cnt + count;
-
-            if (plist_id > 0) {
-                if (H5Pequal(iter_args->plist_id, plist_id) <= 0) {
-                    func_log(__func__, "dxpl is not the same, cannot merge to multi-dset read");
-                    continue;
-                }
-            }
-
-            // Realloc and fill the args with current read
-            iter_args->dset          = (void **)realloc(iter_args->dset, total_cnt * sizeof(void *));
-            iter_args->buf           = (void **)realloc(iter_args->buf, total_cnt * sizeof(void *));
-            iter_args->mem_type_id   = (hid_t *)realloc(iter_args->mem_type_id, total_cnt * sizeof(hid_t));
-            iter_args->mem_space_id  = (hid_t *)realloc(iter_args->mem_space_id, total_cnt * sizeof(hid_t));
-            iter_args->file_space_id = (hid_t *)realloc(iter_args->file_space_id, total_cnt * sizeof(hid_t));
-            for (size_t i = iter_cnt; i < total_cnt; i++) {
-                iter_args->dset[i] = parent_obj[i - iter_cnt]->under_object;
-                if (mem_type_id[i - iter_cnt] > 0)
-                    iter_args->mem_type_id[i] = H5Tcopy(mem_type_id[i - iter_cnt]);
-                if (mem_space_id[i - iter_cnt] > H5S_PLIST && mem_space_id[i - iter_cnt] < H5S_UNLIMITED)
-                    iter_args->mem_space_id[i] = H5Scopy(mem_space_id[i - iter_cnt]);
-                else
-                    iter_args->mem_space_id[i] = mem_space_id[i - iter_cnt];
-                if (file_space_id[i - iter_cnt] > H5S_PLIST && file_space_id[i - iter_cnt] < H5S_UNLIMITED)
-                    iter_args->file_space_id[i] = H5Scopy(file_space_id[i - iter_cnt]);
-                else
-                    iter_args->file_space_id[i] = file_space_id[i - iter_cnt];
-                iter_args->buf[i] = (void *)buf[i - iter_cnt];
-            }
-            // Replace with the new req
-            // TODO: what to do with old req?
-            iter_args->req   = req;
-            iter_args->count = total_cnt;
-
-            task_elt->parent_objs = (struct H5VL_async_t **)realloc(
-                task_elt->parent_objs, total_cnt * sizeof(struct H5VL_async_t *));
-            for (size_t i = iter_cnt; i < total_cnt; i++)
-                task_elt->parent_objs[i] = parent_obj[i - iter_cnt];
-
-            if (NULL != task_elt->h5_state && H5VLfree_lib_state(task_elt->h5_state) < 0)
-                fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
-
-            // Retrieve current library state
-            if (H5VLretrieve_lib_state(&task_elt->h5_state) < 0) {
-                fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5VLretrieve_lib_state failed\n", __func__);
-                found_task = -1;
-                break;
-            }
-
-            found_task = 1;
-            func_log(__func__, "merged multi-dset read");
-            break;
-        }
-
-    } // End DL_FOREACH task_elt
-
-    if (ABT_mutex_unlock(aid->qhead.head_mutex) != ABT_SUCCESS) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
-        return -1;
-    }
-
-    func_leave(__func__);
-
-done:
-    return found_task;
-} // End async_dataset_read_merge_mdset_col
-#endif
-
 #ifdef ENABLE_WRITE_MEMCPY
 /* Returns 1 if the write must borrow the caller's buffer until completion. */
 static int
@@ -8745,111 +8654,6 @@ error:
     }
     return -1;
 } // End async_dataset_write
-
-#if defined(ENABLE_MERGE_DSET) && !defined(ENABLE_WRITE_MEMCPY)
-// Check and merge current write into an existing one in queue, must be collective
-static herr_t
-async_dataset_write_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_async_t **parent_obj,
-                                    hid_t mem_type_id[], hid_t mem_space_id[], hid_t file_space_id[],
-                                    hid_t plist_id, const void **buf, void **req)
-{
-    async_task_t *              task_elt;
-    async_dataset_write_args_t *iter_args  = NULL;
-    int                         found_task = 0, iter_cnt = 0, total_cnt = 0;
-
-    func_enter(__func__, NULL);
-
-    assert(aid);
-    assert(parent_obj);
-    assert(parent_obj[0]->magic == ASYNC_MAGIC);
-
-    if (NULL == aid->qhead.queue) {
-        func_log(__func__, "qhead->queue is NULL");
-        goto done;
-    }
-
-    if (ABT_mutex_lock(aid->qhead.head_mutex) != ABT_SUCCESS) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_lock\n", __func__);
-        return -1;
-    }
-
-    for (task_elt = aid->qhead.queue ? aid->qhead.queue->prev : NULL; task_elt;
-         task_elt = task_elt == aid->qhead.queue ? NULL : task_elt->prev) {
-        if (task_elt->type != COLLECTIVE || task_elt->is_done || task_elt->in_abt_pool)
-            continue;
-
-        // Must be same file and a dset write task
-        if (task_elt->file_scope == parent_obj[0]->file_scope && task_elt->func == async_dataset_write_fn) {
-            // append current write to existing multi dset write
-            iter_args = task_elt->args;
-            iter_cnt  = iter_args->count;
-            total_cnt = iter_cnt + count;
-
-            if (plist_id > 0) {
-                if (H5Pequal(iter_args->plist_id, plist_id) <= 0) {
-                    func_log(__func__, "dxpl is not the same, cannot merge to multi-dset write");
-                    continue;
-                }
-            }
-
-            // Realloc and fill the args with current write
-            iter_args->dset          = (void **)realloc(iter_args->dset, total_cnt * sizeof(void *));
-            iter_args->buf           = (void **)realloc(iter_args->buf, total_cnt * sizeof(void *));
-            iter_args->mem_type_id   = (hid_t *)realloc(iter_args->mem_type_id, total_cnt * sizeof(hid_t));
-            iter_args->mem_space_id  = (hid_t *)realloc(iter_args->mem_space_id, total_cnt * sizeof(hid_t));
-            iter_args->file_space_id = (hid_t *)realloc(iter_args->file_space_id, total_cnt * sizeof(hid_t));
-            for (size_t i = iter_cnt; i < total_cnt; i++) {
-                iter_args->dset[i] = parent_obj[i - iter_cnt]->under_object;
-                if (mem_type_id[i - iter_cnt] > 0)
-                    iter_args->mem_type_id[i] = H5Tcopy(mem_type_id[i - iter_cnt]);
-                if (mem_space_id[i - iter_cnt] > H5S_PLIST && mem_space_id[i - iter_cnt] < H5S_UNLIMITED)
-                    iter_args->mem_space_id[i] = H5Scopy(mem_space_id[i - iter_cnt]);
-                else
-                    iter_args->mem_space_id[i] = mem_space_id[i - iter_cnt];
-                if (file_space_id[i - iter_cnt] > H5S_PLIST && file_space_id[i - iter_cnt] < H5S_UNLIMITED)
-                    iter_args->file_space_id[i] = H5Scopy(file_space_id[i - iter_cnt]);
-                else
-                    iter_args->file_space_id[i] = file_space_id[i - iter_cnt];
-                iter_args->buf[i] = (void *)buf[i - iter_cnt];
-            }
-            // Replace with the new req
-            // TODO: what to do with old req?
-            iter_args->req   = req;
-            iter_args->count = total_cnt;
-
-            task_elt->parent_objs = (struct H5VL_async_t **)realloc(
-                task_elt->parent_objs, total_cnt * sizeof(struct H5VL_async_t *));
-            for (size_t i = iter_cnt; i < total_cnt; i++)
-                task_elt->parent_objs[i] = parent_obj[i - iter_cnt];
-
-            if (NULL != task_elt->h5_state && H5VLfree_lib_state(task_elt->h5_state) < 0)
-                fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
-
-            // Retrieve current library state
-            if (H5VLretrieve_lib_state(&task_elt->h5_state) < 0) {
-                fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5VLretrieve_lib_state failed\n", __func__);
-                found_task = -1;
-                break;
-            }
-
-            found_task = 1;
-            func_log(__func__, "merged multi-dset write");
-            break;
-        }
-
-    } // End task_elt
-
-    if (ABT_mutex_unlock(aid->qhead.head_mutex) != ABT_SUCCESS) {
-        fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
-        return -1;
-    }
-
-    func_leave(__func__);
-
-done:
-    return found_task;
-} // End async_dataset_write_merge_mdset
-#endif // #ifdef ENABLE_MERGE_DSET
 
 static void
 async_dataset_get_fn(void *foo)
@@ -19472,10 +19276,6 @@ H5VL_async_dataset_read(size_t count, void *dset[], hid_t mem_type_id[], hid_t m
     void **        obj = &obj_local; /* Array of object pointers */
     size_t         i;                /* Local index variable */
     herr_t         ret_value;
-    int            merged = 0;
-#ifdef MPI_VERSION
-    H5FD_mpio_xfer_t xfer_mode;
-#endif
 
 #ifdef ENABLE_ASYNC_LOGGING
     printf("------- ASYNC VOL DATASET Read\n");
@@ -19511,26 +19311,11 @@ H5VL_async_dataset_read(size_t count, void *dset[], hid_t mem_type_id[], hid_t m
             free(obj);
     }
     else {
-#ifdef MPI_VERSION
-        H5Pget_dxpl_mpio(plist_id, &xfer_mode);
-#ifdef ENABLE_MERGE_DSET
-        if (xfer_mode == H5FD_MPIO_COLLECTIVE) {
-            if ((merged =
-                     async_dataset_read_merge_mdset_col(async_instance_g, count, o, mem_type_id, mem_space_id,
-                                                        file_space_id, plist_id, buf, req)) < 0)
-                fprintf(fout_g, "  [ASYNC VOL ERROR] with async_dataset_read_merge_mdset_col\n");
-        }
-#endif
-#endif
-        if (merged != 0)
-            return merged < 0 ? -1 : 0;
-        {
-            // Not merged, regular async op
-            if ((ret_value = async_dataset_read(async_instance_g, count, o, mem_type_id, mem_space_id,
-                                                file_space_id, plist_id, buf, req)) < 0) {
-                fprintf(fout_g, "  [ASYNC VOL ERROR] with async_dataset_read\n");
-            }
-        }
+        /* Each application call keeps its collective boundary on every rank. */
+        ret_value = async_dataset_read(async_instance_g, count, o, mem_type_id, mem_space_id, file_space_id,
+                                       plist_id, buf, req);
+        if (ret_value < 0)
+            fprintf(fout_g, "  [ASYNC VOL ERROR] with async_dataset_read\n");
     }
 
     return ret_value;
@@ -19555,10 +19340,6 @@ H5VL_async_dataset_write(size_t count, void *dset[], hid_t mem_type_id[], hid_t 
     void **        obj = &obj_local; /* Array of object pointers */
     size_t         i;
     herr_t         ret_value = 0;
-    int            merged    = 0;
-#if defined(MPI_VERSION) && defined(ENABLE_MERGE_DSET) && !defined(ENABLE_WRITE_MEMCPY)
-    H5FD_mpio_xfer_t xfer_mode;
-#endif
 
 #ifdef ENABLE_ASYNC_LOGGING
     printf("------- ASYNC VOL DATASET Write\n");
@@ -19595,24 +19376,11 @@ H5VL_async_dataset_write(size_t count, void *dset[], hid_t mem_type_id[], hid_t 
             free(obj);
     }
     else {
-#if defined(MPI_VERSION) && defined(ENABLE_MERGE_DSET) && !defined(ENABLE_WRITE_MEMCPY)
-        H5Pget_dxpl_mpio(plist_id, &xfer_mode);
-        if (xfer_mode == H5FD_MPIO_COLLECTIVE) {
-            if ((merged = async_dataset_write_merge_mdset_col(async_instance_g, count, o, mem_type_id,
-                                                              mem_space_id, file_space_id, plist_id, buf,
-                                                              req)) < 0)
-                return -1;
-        }
-#endif
-        if (merged != 0)
-            return merged < 0 ? -1 : 0;
-        {
-            // Not merged, regular async op
-            if ((ret_value = async_dataset_write(async_instance_g, count, o, mem_type_id, mem_space_id,
-                                                 file_space_id, plist_id, buf, req)) < 0) {
-                fprintf(fout_g, "  [ASYNC VOL ERROR] with async_dataset_write\n");
-            }
-        }
+        /* Each application call keeps its collective boundary on every rank. */
+        ret_value = async_dataset_write(async_instance_g, count, o, mem_type_id, mem_space_id, file_space_id,
+                                        plist_id, buf, req);
+        if (ret_value < 0)
+            fprintf(fout_g, "  [ASYNC VOL ERROR] with async_dataset_write\n");
     }
 
     return ret_value;
