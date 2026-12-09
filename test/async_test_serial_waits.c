@@ -37,30 +37,30 @@ track_close(const char *name, size_t size, void *value)
 int
 main(void)
 {
-    hid_t file_a = H5I_INVALID_HID, file_b = H5I_INVALID_HID;
-    hid_t space = H5I_INVALID_HID, dset = H5I_INVALID_HID, events = H5I_INVALID_HID;
-    hid_t dxpl = H5I_INVALID_HID;
-    int original = 42, replacement = 78, result = 0, canceled = 0, ret = 1;
+    hid_t   file_a = H5I_INVALID_HID, file_b = H5I_INVALID_HID;
+    hid_t   space = H5I_INVALID_HID, dset = H5I_INVALID_HID, events = H5I_INVALID_HID;
+    hid_t   dxpl     = H5I_INVALID_HID;
+    int     original = 42, replacement = 78, result = 0, canceled = 0, ret = 1;
     hbool_t failed;
-    size_t pending;
-    bool paused = false;
+    size_t  pending;
+    bool    paused = false;
 
     static int live_lists = 1;
-    int *counter = &live_lists;
-    hid_t read_dxpl = H5I_INVALID_HID;
+    int *      counter    = &live_lists;
+    hid_t      read_dxpl  = H5I_INVALID_HID;
 #ifdef ENABLE_WRITE_MEMCPY
     static unsigned char buffer[1048576];
-    hsize_t extent = sizeof(buffer);
-    hid_t bulk_space = H5I_INVALID_HID, bulk = H5I_INVALID_HID;
+    hsize_t              extent     = sizeof(buffer);
+    hid_t                bulk_space = H5I_INVALID_HID, bulk = H5I_INVALID_HID;
     if (setenv("HDF5_ASYNC_MAX_MEM_MB", "1", 1) != 0)
         return 1;
 #endif
 
     file_a = H5Fcreate("wait_file_a.h5", H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
     file_b = H5Fcreate("wait_file_b.h5", H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
-    space = H5Screate(H5S_SCALAR);
+    space  = H5Screate(H5S_SCALAR);
     events = H5EScreate();
-    dxpl = H5Pcreate(H5P_DATASET_XFER);
+    dxpl   = H5Pcreate(H5P_DATASET_XFER);
     if (file_a < 0 || file_b < 0 || space < 0 || events < 0 || dxpl < 0)
         goto done;
 
@@ -73,8 +73,8 @@ main(void)
         fprintf(stderr, "A finite event-set wait should leave the delayed write pending\n");
         goto done;
     }
-    if (H5Fwait(file_a, dxpl) < 0 ||
-        H5ESwait(events, H5ES_WAIT_NONE, &pending, &failed) < 0 || failed || pending != 1) {
+    if (H5Fwait(file_a, dxpl) < 0 || H5ESwait(events, H5ES_WAIT_NONE, &pending, &failed) < 0 || failed ||
+        pending != 1) {
         fprintf(stderr, "Waiting for file A should leave file B's delayed write pending\n");
         goto done;
     }
@@ -85,8 +85,7 @@ main(void)
     bulk_space = H5Screate_simple(1, &extent, NULL);
     if (bulk_space < 0)
         goto done;
-    bulk = H5Dcreate2(file_b, "budget", H5T_NATIVE_UCHAR, bulk_space, H5P_DEFAULT, H5P_DEFAULT,
-                      H5P_DEFAULT);
+    bulk = H5Dcreate2(file_b, "budget", H5T_NATIVE_UCHAR, bulk_space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
     if (bulk < 0)
         goto done;
 #endif
@@ -103,11 +102,11 @@ main(void)
 
     read_dxpl = H5Pcopy(dxpl);
     if (read_dxpl < 0 ||
-        H5Pinsert2(read_dxpl, "live copies", sizeof(counter), &counter, NULL, NULL, NULL, track_copy,
-                   NULL, track_close) < 0 ||
-        H5Dread_async(dset, H5T_NATIVE_INT, space, space, read_dxpl, &result, events) < 0 ||
-        live_lists < 2 || H5EScancel(events, &pending, &failed) < 0 || failed || pending ||
-        canceled != 2 || result != 0 || live_lists != 1) {
+        H5Pinsert2(read_dxpl, "live copies", sizeof(counter), &counter, NULL, NULL, NULL, track_copy, NULL,
+                   track_close) < 0 ||
+        H5Dread_async(dset, H5T_NATIVE_INT, space, space, read_dxpl, &result, events) < 0 || live_lists < 2 ||
+        H5EScancel(events, &pending, &failed) < 0 || failed || pending || canceled != 2 || result != 0 ||
+        live_lists != 1) {
         fprintf(stderr, "Canceling a queued read should release its copied transfer list\n");
         goto done;
     }

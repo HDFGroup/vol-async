@@ -354,7 +354,7 @@ typedef struct async_dataset_write_args_t {
     void **buf;
     void **req;
 #ifdef ENABLE_WRITE_MEMCPY
-    bool   *owns_buf;
+    bool *  owns_buf;
     hsize_t copied_bytes;
 #endif
 } async_dataset_write_args_t;
@@ -1373,16 +1373,16 @@ async_instance_init(int backing_thread_count)
         } // end for
     }     // end else
 
-    aid->pool                    = pool;
-    aid->xstreams                = progress_xstreams;
-    aid->num_xstreams            = backing_thread_count;
-    aid->progress_scheds         = progress_scheds;
-    aid->nfopen                  = 0;
-    aid->ex_delay                = false;
-    aid->ex_fclose               = false;
-    aid->ex_gclose               = false;
-    aid->ex_dclose               = false;
-    aid->pause                   = false;
+    aid->pool            = pool;
+    aid->xstreams        = progress_xstreams;
+    aid->num_xstreams    = backing_thread_count;
+    aid->progress_scheds = progress_scheds;
+    aid->nfopen          = 0;
+    aid->ex_delay        = false;
+    aid->ex_fclose       = false;
+    aid->ex_gclose       = false;
+    aid->ex_dclose       = false;
+    aid->pause           = false;
     atomic_init(&aid->start_abt_push, false);
     aid->disable_implicit        = false;
     aid->disable_implicit_file   = false;
@@ -2253,7 +2253,7 @@ static void
 publish_task_completion(async_task_t *task)
 {
     task->in_abt_pool = false;
-    task->is_done = true;
+    task->is_done     = true;
     ABT_eventual_set(task->eventual, NULL, 0);
 }
 
@@ -2275,7 +2275,7 @@ dispatch_ready_task(async_qhead_t *qhead, ABT_pool pool, const char *call_func)
         /* Publish the active task before the worker can complete it. */
         if (ABT_thread_create(pool, run_queued_task, task, ABT_THREAD_ATTR_NULL, &task->abt_thread) ==
             ABT_SUCCESS) {
-            qhead->active = task;
+            qhead->active     = task;
             task->in_abt_pool = true;
             return ret;
         }
@@ -2297,7 +2297,7 @@ push_task_to_abt_pool(async_qhead_t *qhead, ABT_pool pool, const char *call_func
         return -1;
 
     qhead->dispatch_requested = true;
-    herr_t ret = dispatch_ready_task(qhead, pool, call_func);
+    herr_t ret                = dispatch_ready_task(qhead, pool, call_func);
     ABT_mutex_unlock(qhead->head_mutex);
     return ret;
 }
@@ -2305,7 +2305,7 @@ push_task_to_abt_pool(async_qhead_t *qhead, ABT_pool pool, const char *call_func
 static void
 run_queued_task(void *arg)
 {
-    async_task_t  *task = arg;
+    async_task_t * task  = arg;
     async_qhead_t *qhead = &async_instance_g->qhead;
 
     task->func(task);
@@ -2496,7 +2496,7 @@ static herr_t
 wait_for_queued_tasks(H5VL_async_t *obj, bool file_scope)
 {
     async_qhead_t *qhead = &async_instance_g->qhead;
-    async_task_t  *task;
+    async_task_t * task;
     async_task_t **tasks = NULL;
     size_t         count = 0, index = 0;
     herr_t         ret = 0;
@@ -2505,8 +2505,8 @@ wait_for_queued_tasks(H5VL_async_t *obj, bool file_scope)
         return -1;
 
     DL_FOREACH(qhead->queue, task)
-        if (!task->is_done && (file_scope ? task->file == obj : task->async_obj == obj))
-            count++;
+    if (!task->is_done && (file_scope ? task->file == obj : task->async_obj == obj))
+        count++;
 
     if (count) {
         tasks = calloc(count, sizeof(*tasks));
@@ -4695,7 +4695,7 @@ block_and_wait_task(async_task_t *async_task, const char *call_func)
             return -1;
         }
         async_task->in_abt_pool = true;
-        run_inline = true;
+        run_inline              = true;
     }
     else {
         qhead->blocking_waiters++;
@@ -4766,8 +4766,8 @@ async_attr_create_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    async_task_t *            task = (async_task_t *)foo;
-    async_attr_create_args_t *args = (async_attr_create_args_t *)(task->args);
+    async_task_t *            task                  = (async_task_t *)foo;
+    async_attr_create_args_t *args                  = (async_attr_create_args_t *)(task->args);
 
 #ifdef ENABLE_TIMING
     task->start_time = clock();
@@ -5104,8 +5104,8 @@ async_attr_open_fn(void *foo)
     int                     attempt_count         = 0;
     int                     is_lock               = 0;
     hbool_t                 is_lib_state_restored = false;
-    async_task_t *          task = (async_task_t *)foo;
-    async_attr_open_args_t *args = (async_attr_open_args_t *)(task->args);
+    async_task_t *          task                  = (async_task_t *)foo;
+    async_attr_open_args_t *args                  = (async_attr_open_args_t *)(task->args);
 
 #ifdef ENABLE_TIMING
     task->start_time = clock();
@@ -5433,8 +5433,8 @@ async_attr_read_fn(void *foo)
     int                     attempt_count         = 0;
     int                     is_lock               = 0;
     hbool_t                 is_lib_state_restored = false;
-    async_task_t *          task = (async_task_t *)foo;
-    async_attr_read_args_t *args = (async_attr_read_args_t *)(task->args);
+    async_task_t *          task                  = (async_task_t *)foo;
+    async_attr_read_args_t *args                  = (async_attr_read_args_t *)(task->args);
     herr_t                  status;
 
 #ifdef ENABLE_TIMING
@@ -5762,8 +5762,8 @@ static bool
 write_copy_fits(async_instance_t *aid, size_t size, const char *call_func)
 {
     /* The HDF5 lock serializes new reservations. Cleanup can release bytes concurrently. */
-    hsize_t used_mem = atomic_load_explicit(&aid->used_mem, memory_order_relaxed);
-    long    pages = get_avphys_pages();
+    hsize_t used_mem  = atomic_load_explicit(&aid->used_mem, memory_order_relaxed);
+    long    pages     = get_avphys_pages();
     long    page_size = sysconf(_SC_PAGESIZE);
 
     if (used_mem > aid->max_mem || size > aid->max_mem - used_mem ||
@@ -5781,7 +5781,7 @@ get_attribute_npoints(H5VL_async_t *attr, hid_t dxpl_id)
         return attr->attr_npoints;
 
     H5VL_attr_get_args_t args = {.op_type = H5VL_ATTR_GET_SPACE};
-    herr_t status;
+    herr_t               status;
     H5E_BEGIN_TRY
     {
         status = H5VLattr_get(attr->under_object, attr->under_vol_id, &args, dxpl_id, NULL);
@@ -5823,8 +5823,8 @@ async_attr_write_fn(void *foo)
     int                      attempt_count         = 0;
     int                      is_lock               = 0;
     hbool_t                  is_lib_state_restored = false;
-    async_task_t *           task = (async_task_t *)foo;
-    async_attr_write_args_t *args = (async_attr_write_args_t *)(task->args);
+    async_task_t *           task                  = (async_task_t *)foo;
+    async_attr_write_args_t *args                  = (async_attr_write_args_t *)(task->args);
     herr_t                   status;
 
 #ifdef ENABLE_TIMING
@@ -5951,8 +5951,8 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
     H5VL_async_t *           new_req     = NULL;
     task_type_t              task_type;
     bool                     prev_push_state = aid->start_abt_push;
-    hbool_t                  acquired    = false;
-    unsigned int             mutex_count = 1;
+    hbool_t                  acquired        = false;
+    unsigned int             mutex_count     = 1;
 
     func_enter(__func__, NULL);
 
@@ -5995,7 +5995,7 @@ async_attr_write(async_instance_t *aid, H5VL_async_t *parent_obj, hid_t mem_type
         if (!copy)
             goto error;
         memcpy(copy, buf, copy_size);
-        args->buf = copy;
+        args->buf          = copy;
         args->copied_bytes = copy_size;
         atomic_fetch_add_explicit(&aid->used_mem, copy_size, memory_order_relaxed);
     }
@@ -6107,8 +6107,8 @@ async_attr_get_fn(void *foo)
     int                    attempt_count         = 0;
     int                    is_lock               = 0;
     hbool_t                is_lib_state_restored = false;
-    async_task_t *         task = (async_task_t *)foo;
-    async_attr_get_args_t *args = (async_attr_get_args_t *)(task->args);
+    async_task_t *         task                  = (async_task_t *)foo;
+    async_attr_get_args_t *args                  = (async_attr_get_args_t *)(task->args);
     herr_t                 status;
 
 #ifdef ENABLE_TIMING
@@ -6381,8 +6381,8 @@ async_attr_specific_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    async_task_t *              task = (async_task_t *)foo;
-    async_attr_specific_args_t *args = (async_attr_specific_args_t *)(task->args);
+    async_task_t *              task                  = (async_task_t *)foo;
+    async_attr_specific_args_t *args                  = (async_attr_specific_args_t *)(task->args);
     herr_t                      status;
 
 #ifdef ENABLE_TIMING
@@ -6673,8 +6673,8 @@ async_attr_optional_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    async_task_t *              task = (async_task_t *)foo;
-    async_attr_optional_args_t *args = (async_attr_optional_args_t *)(task->args);
+    async_task_t *              task                  = (async_task_t *)foo;
+    async_attr_optional_args_t *args                  = (async_attr_optional_args_t *)(task->args);
     herr_t                      status;
 
 #ifdef ENABLE_TIMING
@@ -6944,8 +6944,8 @@ async_attr_close_fn(void *foo)
     int                      attempt_count         = 0;
     int                      is_lock               = 0;
     hbool_t                  is_lib_state_restored = false;
-    async_task_t *           task = (async_task_t *)foo;
-    async_attr_close_args_t *args = (async_attr_close_args_t *)(task->args);
+    async_task_t *           task                  = (async_task_t *)foo;
+    async_attr_close_args_t *args                  = (async_attr_close_args_t *)(task->args);
     herr_t                   status;
 
 #ifdef ENABLE_TIMING
@@ -7220,8 +7220,8 @@ async_dataset_create_fn(void *foo)
     int                          attempt_count         = 0;
     int                          is_lock               = 0;
     hbool_t                      is_lib_state_restored = false;
-    async_task_t *               task = (async_task_t *)foo;
-    async_dataset_create_args_t *args = (async_dataset_create_args_t *)(task->args);
+    async_task_t *               task                  = (async_task_t *)foo;
+    async_dataset_create_args_t *args                  = (async_dataset_create_args_t *)(task->args);
 
 #ifdef ENABLE_TIMING
     task->start_time = clock();
@@ -7552,8 +7552,8 @@ async_dataset_open_fn(void *foo)
     int                        attempt_count         = 0;
     int                        is_lock               = 0;
     hbool_t                    is_lib_state_restored = false;
-    async_task_t *             task = (async_task_t *)foo;
-    async_dataset_open_args_t *args = (async_dataset_open_args_t *)(task->args);
+    async_task_t *             task                  = (async_task_t *)foo;
+    async_dataset_open_args_t *args                  = (async_dataset_open_args_t *)(task->args);
 
 #ifdef ENABLE_TIMING
     task->start_time = clock();
@@ -7880,8 +7880,8 @@ async_dataset_read_fn(void *foo)
     int                        attempt_count         = 0;
     int                        is_lock               = 0;
     hbool_t                    is_lib_state_restored = false;
-    async_task_t *             task = (async_task_t *)foo;
-    async_dataset_read_args_t *args = (async_dataset_read_args_t *)(task->args);
+    async_task_t *             task                  = (async_task_t *)foo;
+    async_dataset_read_args_t *args                  = (async_dataset_read_args_t *)(task->args);
     herr_t                     status;
 
 #ifdef ENABLE_TIMING
@@ -8353,7 +8353,7 @@ copy_dataset_write_buffer(async_instance_t *aid, async_dataset_write_args_t *arg
         args->mem_space_id[i] = packed_space;
     }
 
-    args->buf[i] = copy;
+    args->buf[i]      = copy;
     args->owns_buf[i] = true;
     args->copied_bytes += copy_size;
     atomic_fetch_add_explicit(&aid->used_mem, copy_size, memory_order_relaxed);
@@ -8380,8 +8380,7 @@ free_dataset_write_args(void *data)
     for (size_t i = 0; i < args->count; i++) {
         if (args->mem_type_id && args->mem_type_id[i] > 0)
             H5Tclose(args->mem_type_id[i]);
-        if (args->mem_space_id && args->mem_space_id[i] > H5S_PLIST &&
-            args->mem_space_id[i] < H5S_UNLIMITED)
+        if (args->mem_space_id && args->mem_space_id[i] > H5S_PLIST && args->mem_space_id[i] < H5S_UNLIMITED)
             H5Sclose(args->mem_space_id[i]);
         if (args->file_space_id && args->file_space_id[i] > H5S_PLIST &&
             args->file_space_id[i] < H5S_UNLIMITED)
@@ -8405,8 +8404,8 @@ async_dataset_write_fn(void *foo)
     int                         attempt_count = 0;
     int                         is_lock = 0, count = 0;
     hbool_t                     is_lib_state_restored = false;
-    async_task_t *              task = (async_task_t *)foo;
-    async_dataset_write_args_t *args = (async_dataset_write_args_t *)(task->args);
+    async_task_t *              task                  = (async_task_t *)foo;
+    async_dataset_write_args_t *args                  = (async_dataset_write_args_t *)(task->args);
     herr_t                      status;
 
 #ifdef ENABLE_TIMING
@@ -8546,8 +8545,8 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
     bool                        queued      = false;
     H5VL_async_t *              new_req     = NULL;
     task_type_t                 task_type;
-    hbool_t                     acquired    = false;
-    unsigned int                mutex_count = 1;
+    hbool_t                     acquired        = false;
+    unsigned int                mutex_count     = 1;
     bool                        prev_push_state = aid->start_abt_push;
 #ifdef MPI_VERSION
     H5FD_mpio_xfer_t xfer_mode = H5FD_MPIO_INDEPENDENT;
@@ -8818,7 +8817,6 @@ async_dataset_write_merge_mdset_col(async_instance_t *aid, size_t count, H5VL_as
             for (size_t i = iter_cnt; i < total_cnt; i++)
                 task_elt->parent_objs[i] = parent_obj[i - iter_cnt];
 
-
             if (NULL != task_elt->h5_state && H5VLfree_lib_state(task_elt->h5_state) < 0)
                 fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
 
@@ -8857,8 +8855,8 @@ async_dataset_get_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    async_task_t *            task = (async_task_t *)foo;
-    async_dataset_get_args_t *args = (async_dataset_get_args_t *)(task->args);
+    async_task_t *            task                  = (async_task_t *)foo;
+    async_dataset_get_args_t *args                  = (async_dataset_get_args_t *)(task->args);
     herr_t                    status;
 
 #ifdef ENABLE_TIMING
@@ -9138,8 +9136,8 @@ async_dataset_specific_fn(void *foo)
     int                            attempt_count         = 0;
     int                            is_lock               = 0;
     hbool_t                        is_lib_state_restored = false;
-    async_task_t *                 task = (async_task_t *)foo;
-    async_dataset_specific_args_t *args = (async_dataset_specific_args_t *)(task->args);
+    async_task_t *                 task                  = (async_task_t *)foo;
+    async_dataset_specific_args_t *args                  = (async_dataset_specific_args_t *)(task->args);
     herr_t                         status;
 
 #ifdef ENABLE_TIMING
@@ -9415,8 +9413,8 @@ async_dataset_optional_fn(void *foo)
     int                            attempt_count         = 0;
     int                            is_lock               = 0;
     hbool_t                        is_lib_state_restored = false;
-    async_task_t *                 task = (async_task_t *)foo;
-    async_dataset_optional_args_t *args = (async_dataset_optional_args_t *)(task->args);
+    async_task_t *                 task                  = (async_task_t *)foo;
+    async_dataset_optional_args_t *args                  = (async_dataset_optional_args_t *)(task->args);
     herr_t                         status;
 
 #ifdef ENABLE_TIMING
@@ -9687,8 +9685,8 @@ async_dataset_close_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    async_task_t *              task = (async_task_t *)foo;
-    async_dataset_close_args_t *args = (async_dataset_close_args_t *)(task->args);
+    async_task_t *              task                  = (async_task_t *)foo;
+    async_dataset_close_args_t *args                  = (async_dataset_close_args_t *)(task->args);
     herr_t                      status;
 
 #ifdef ENABLE_TIMING
@@ -9972,8 +9970,8 @@ async_datatype_commit_fn(void *foo)
     int                           attempt_count         = 0;
     int                           is_lock               = 0;
     hbool_t                       is_lib_state_restored = false;
-    async_task_t *                task = (async_task_t *)foo;
-    async_datatype_commit_args_t *args = (async_datatype_commit_args_t *)(task->args);
+    async_task_t *                task                  = (async_task_t *)foo;
+    async_datatype_commit_args_t *args                  = (async_datatype_commit_args_t *)(task->args);
     void *                        under_obj;
 
 #ifdef ENABLE_TIMING
@@ -10291,8 +10289,8 @@ async_datatype_open_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    async_task_t *              task = (async_task_t *)foo;
-    async_datatype_open_args_t *args = (async_datatype_open_args_t *)(task->args);
+    async_task_t *              task                  = (async_task_t *)foo;
+    async_datatype_open_args_t *args                  = (async_datatype_open_args_t *)(task->args);
 
 #ifdef ENABLE_TIMING
     task->start_time = clock();
@@ -10595,8 +10593,8 @@ async_datatype_get_fn(void *foo)
     int                        attempt_count         = 0;
     int                        is_lock               = 0;
     hbool_t                    is_lib_state_restored = false;
-    async_task_t *             task = (async_task_t *)foo;
-    async_datatype_get_args_t *args = (async_datatype_get_args_t *)(task->args);
+    async_task_t *             task                  = (async_task_t *)foo;
+    async_datatype_get_args_t *args                  = (async_datatype_get_args_t *)(task->args);
     herr_t                     status;
 
 #ifdef ENABLE_TIMING
@@ -10871,8 +10869,8 @@ async_datatype_specific_fn(void *foo)
     int                             attempt_count         = 0;
     int                             is_lock               = 0;
     hbool_t                         is_lib_state_restored = false;
-    async_task_t *                  task = (async_task_t *)foo;
-    async_datatype_specific_args_t *args = (async_datatype_specific_args_t *)(task->args);
+    async_task_t *                  task                  = (async_task_t *)foo;
+    async_datatype_specific_args_t *args                  = (async_datatype_specific_args_t *)(task->args);
     herr_t                          status;
 
 #ifdef ENABLE_TIMING
@@ -11144,8 +11142,8 @@ async_datatype_optional_fn(void *foo)
     int                             attempt_count         = 0;
     int                             is_lock               = 0;
     hbool_t                         is_lib_state_restored = false;
-    async_task_t *                  task = (async_task_t *)foo;
-    async_datatype_optional_args_t *args = (async_datatype_optional_args_t *)(task->args);
+    async_task_t *                  task                  = (async_task_t *)foo;
+    async_datatype_optional_args_t *args                  = (async_datatype_optional_args_t *)(task->args);
     herr_t                          status;
 
 #ifdef ENABLE_TIMING
@@ -11417,8 +11415,8 @@ async_datatype_close_fn(void *foo)
     int                          attempt_count         = 0;
     int                          is_lock               = 0;
     hbool_t                      is_lib_state_restored = false;
-    async_task_t *               task = (async_task_t *)foo;
-    async_datatype_close_args_t *args = (async_datatype_close_args_t *)(task->args);
+    async_task_t *               task                  = (async_task_t *)foo;
+    async_datatype_close_args_t *args                  = (async_datatype_close_args_t *)(task->args);
     herr_t                       status;
 
 #ifdef ENABLE_TIMING
@@ -11693,9 +11691,9 @@ async_file_create_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    H5VL_async_info_t *       info = NULL;
-    async_task_t *            task = (async_task_t *)foo;
-    async_file_create_args_t *args = (async_file_create_args_t *)(task->args);
+    H5VL_async_info_t *       info                  = NULL;
+    async_task_t *            task                  = (async_task_t *)foo;
+    async_file_create_args_t *args                  = (async_file_create_args_t *)(task->args);
     /* herr_t status; */
     hid_t under_vol_id;
     /* uint64_t supported;          /1* Whether 'post open' operation is supported by VOL connector *1/ */
@@ -12002,9 +12000,9 @@ async_file_open_fn(void *foo)
     int                     attempt_count         = 0;
     int                     is_lock               = 0;
     hbool_t                 is_lib_state_restored = false;
-    H5VL_async_info_t *     info = NULL;
-    async_task_t *          task = (async_task_t *)foo;
-    async_file_open_args_t *args = (async_file_open_args_t *)(task->args);
+    H5VL_async_info_t *     info                  = NULL;
+    async_task_t *          task                  = (async_task_t *)foo;
+    async_file_open_args_t *args                  = (async_file_open_args_t *)(task->args);
     /* herr_t status; */
     hid_t under_vol_id;
     /* uint64_t supported;          /1* Whether 'post open' operation is supported by VOL connector *1/ */
@@ -12303,8 +12301,8 @@ async_file_get_fn(void *foo)
     int                    attempt_count         = 0;
     int                    is_lock               = 0;
     hbool_t                is_lib_state_restored = false;
-    async_task_t *         task = (async_task_t *)foo;
-    async_file_get_args_t *args = (async_file_get_args_t *)(task->args);
+    async_task_t *         task                  = (async_task_t *)foo;
+    async_file_get_args_t *args                  = (async_file_get_args_t *)(task->args);
     herr_t                 status;
 
 #ifdef ENABLE_TIMING
@@ -12578,8 +12576,8 @@ async_file_specific_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    async_task_t *              task = (async_task_t *)foo;
-    async_file_specific_args_t *args = (async_file_specific_args_t *)(task->args);
+    async_task_t *              task                  = (async_task_t *)foo;
+    async_file_specific_args_t *args                  = (async_file_specific_args_t *)(task->args);
     herr_t                      status;
 
 #ifdef ENABLE_TIMING
@@ -12862,8 +12860,8 @@ async_file_optional_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    async_task_t *              task = (async_task_t *)foo;
-    async_file_optional_args_t *args = (async_file_optional_args_t *)(task->args);
+    async_task_t *              task                  = (async_task_t *)foo;
+    async_file_optional_args_t *args                  = (async_file_optional_args_t *)(task->args);
     herr_t                      status;
 
 #ifdef ENABLE_TIMING
@@ -12973,7 +12971,6 @@ done:
     }
 
     func_log_int1(__func__, "released global lock, count", (int)mutex_count);
-
 
 #ifdef ENABLE_TIMING
     task->end_time = clock();
@@ -13148,8 +13145,8 @@ async_file_close_fn(void *foo)
     int                      attempt_count         = 0;
     int                      is_lock               = 0;
     hbool_t                  is_lib_state_restored = false;
-    async_task_t *           task = (async_task_t *)foo;
-    async_file_close_args_t *args = (async_file_close_args_t *)(task->args);
+    async_task_t *           task                  = (async_task_t *)foo;
+    async_file_close_args_t *args                  = (async_file_close_args_t *)(task->args);
     herr_t                   status;
 
 #ifdef ENABLE_TIMING
@@ -13261,7 +13258,6 @@ done:
         if (ABT_mutex_unlock(task->async_obj->obj_mutex) != ABT_SUCCESS)
             fprintf(fout_g, "  [      ABT ERROR] %s ABT_mutex_unlock failed\n", __func__);
     }
-
 
     // Free all the resources allocated for this file, e.g. tasks
     free_file_async_resources_fn(task->async_obj, __func__);
@@ -13464,8 +13460,8 @@ async_group_create_fn(void *foo)
     int                        attempt_count         = 0;
     int                        is_lock               = 0;
     hbool_t                    is_lib_state_restored = false;
-    async_task_t *             task = (async_task_t *)foo;
-    async_group_create_args_t *args = (async_group_create_args_t *)(task->args);
+    async_task_t *             task                  = (async_task_t *)foo;
+    async_group_create_args_t *args                  = (async_group_create_args_t *)(task->args);
 
 #ifdef ENABLE_TIMING
     task->start_time = clock();
@@ -13787,8 +13783,8 @@ async_group_open_fn(void *foo)
     int                      attempt_count         = 0;
     int                      is_lock               = 0;
     hbool_t                  is_lib_state_restored = false;
-    async_task_t *           task = (async_task_t *)foo;
-    async_group_open_args_t *args = (async_group_open_args_t *)(task->args);
+    async_task_t *           task                  = (async_task_t *)foo;
+    async_group_open_args_t *args                  = (async_group_open_args_t *)(task->args);
 
 #ifdef ENABLE_TIMING
     task->start_time = clock();
@@ -14091,8 +14087,8 @@ async_group_get_fn(void *foo)
     int                     attempt_count         = 0;
     int                     is_lock               = 0;
     hbool_t                 is_lib_state_restored = false;
-    async_task_t *          task = (async_task_t *)foo;
-    async_group_get_args_t *args = (async_group_get_args_t *)(task->args);
+    async_task_t *          task                  = (async_task_t *)foo;
+    async_group_get_args_t *args                  = (async_group_get_args_t *)(task->args);
     herr_t                  status;
 
 #ifdef ENABLE_TIMING
@@ -14371,8 +14367,8 @@ async_group_specific_fn(void *foo)
     int                          attempt_count         = 0;
     int                          is_lock               = 0;
     hbool_t                      is_lib_state_restored = false;
-    async_task_t *               task = (async_task_t *)foo;
-    async_group_specific_args_t *args = (async_group_specific_args_t *)(task->args);
+    async_task_t *               task                  = (async_task_t *)foo;
+    async_group_specific_args_t *args                  = (async_group_specific_args_t *)(task->args);
     herr_t                       status;
 
 #ifdef ENABLE_TIMING
@@ -14643,8 +14639,8 @@ async_group_optional_fn(void *foo)
     int                          attempt_count         = 0;
     int                          is_lock               = 0;
     hbool_t                      is_lib_state_restored = false;
-    async_task_t *               task = (async_task_t *)foo;
-    async_group_optional_args_t *args = (async_group_optional_args_t *)(task->args);
+    async_task_t *               task                  = (async_task_t *)foo;
+    async_group_optional_args_t *args                  = (async_group_optional_args_t *)(task->args);
     herr_t                       status;
 
 #ifdef ENABLE_TIMING
@@ -14915,8 +14911,8 @@ async_group_close_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    async_task_t *            task = (async_task_t *)foo;
-    async_group_close_args_t *args = (async_group_close_args_t *)(task->args);
+    async_task_t *            task                  = (async_task_t *)foo;
+    async_group_close_args_t *args                  = (async_group_close_args_t *)(task->args);
     herr_t                    status;
 
 #ifdef ENABLE_TIMING
@@ -15208,8 +15204,8 @@ async_link_create_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    async_task_t *            task = (async_task_t *)foo;
-    async_link_create_args_t *args = (async_link_create_args_t *)(task->args);
+    async_task_t *            task                  = (async_task_t *)foo;
+    async_link_create_args_t *args                  = (async_link_create_args_t *)(task->args);
     herr_t                    status;
 
 #ifdef ENABLE_TIMING
@@ -15522,8 +15518,8 @@ async_link_copy_fn(void *foo)
     int                     attempt_count         = 0;
     int                     is_lock               = 0;
     hbool_t                 is_lib_state_restored = false;
-    async_task_t *          task = (async_task_t *)foo;
-    async_link_copy_args_t *args = (async_link_copy_args_t *)(task->args);
+    async_task_t *          task                  = (async_task_t *)foo;
+    async_link_copy_args_t *args                  = (async_link_copy_args_t *)(task->args);
     herr_t                  status;
 
 #ifdef ENABLE_TIMING
@@ -15828,8 +15824,8 @@ async_link_move_fn(void *foo)
     int                     attempt_count         = 0;
     int                     is_lock               = 0;
     hbool_t                 is_lib_state_restored = false;
-    async_task_t *          task = (async_task_t *)foo;
-    async_link_move_args_t *args = (async_link_move_args_t *)(task->args);
+    async_task_t *          task                  = (async_task_t *)foo;
+    async_link_move_args_t *args                  = (async_link_move_args_t *)(task->args);
     herr_t                  status;
 
 #ifdef ENABLE_TIMING
@@ -16137,8 +16133,8 @@ async_link_get_fn(void *foo)
     int                    attempt_count         = 0;
     int                    is_lock               = 0;
     hbool_t                is_lib_state_restored = false;
-    async_task_t *         task = (async_task_t *)foo;
-    async_link_get_args_t *args = (async_link_get_args_t *)(task->args);
+    async_task_t *         task                  = (async_task_t *)foo;
+    async_link_get_args_t *args                  = (async_link_get_args_t *)(task->args);
     herr_t                 status;
 
 #ifdef ENABLE_TIMING
@@ -16421,8 +16417,8 @@ async_link_specific_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    async_task_t *              task = (async_task_t *)foo;
-    async_link_specific_args_t *args = (async_link_specific_args_t *)(task->args);
+    async_task_t *              task                  = (async_task_t *)foo;
+    async_link_specific_args_t *args                  = (async_link_specific_args_t *)(task->args);
     herr_t                      status;
 
 #ifdef ENABLE_TIMING
@@ -16709,8 +16705,8 @@ async_link_optional_fn(void *foo)
     int                         attempt_count         = 0;
     int                         is_lock               = 0;
     hbool_t                     is_lib_state_restored = false;
-    async_task_t *              task = (async_task_t *)foo;
-    async_link_optional_args_t *args = (async_link_optional_args_t *)(task->args);
+    async_task_t *              task                  = (async_task_t *)foo;
+    async_link_optional_args_t *args                  = (async_link_optional_args_t *)(task->args);
     herr_t                      status;
 
 #ifdef ENABLE_TIMING
@@ -16994,8 +16990,8 @@ async_object_open_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    async_task_t *            task = (async_task_t *)foo;
-    async_object_open_args_t *args = (async_object_open_args_t *)(task->args);
+    async_task_t *            task                  = (async_task_t *)foo;
+    async_object_open_args_t *args                  = (async_object_open_args_t *)(task->args);
     void *                    obj;
 
 #ifdef ENABLE_TIMING
@@ -17297,8 +17293,8 @@ async_object_copy_fn(void *foo)
     int                       attempt_count         = 0;
     int                       is_lock               = 0;
     hbool_t                   is_lib_state_restored = false;
-    async_task_t *            task = (async_task_t *)foo;
-    async_object_copy_args_t *args = (async_object_copy_args_t *)(task->args);
+    async_task_t *            task                  = (async_task_t *)foo;
+    async_object_copy_args_t *args                  = (async_object_copy_args_t *)(task->args);
     herr_t                    status;
 
 #ifdef ENABLE_TIMING
@@ -17607,8 +17603,8 @@ async_object_get_fn(void *foo)
     int                      attempt_count         = 0;
     int                      is_lock               = 0;
     hbool_t                  is_lib_state_restored = false;
-    async_task_t *           task = (async_task_t *)foo;
-    async_object_get_args_t *args = (async_object_get_args_t *)(task->args);
+    async_task_t *           task                  = (async_task_t *)foo;
+    async_object_get_args_t *args                  = (async_object_get_args_t *)(task->args);
     herr_t                   status;
 
 #ifdef ENABLE_TIMING
@@ -17895,8 +17891,8 @@ async_object_specific_fn(void *foo)
     int                           attempt_count         = 0;
     int                           is_lock               = 0;
     hbool_t                       is_lib_state_restored = false;
-    async_task_t *                task = (async_task_t *)foo;
-    async_object_specific_args_t *args = (async_object_specific_args_t *)(task->args);
+    async_task_t *                task                  = (async_task_t *)foo;
+    async_object_specific_args_t *args                  = (async_object_specific_args_t *)(task->args);
     herr_t                        status;
 
 #ifdef ENABLE_TIMING
@@ -18188,8 +18184,8 @@ async_object_optional_fn(void *foo)
     int                           attempt_count         = 0;
     int                           is_lock               = 0;
     hbool_t                       is_lib_state_restored = false;
-    async_task_t *                task = (async_task_t *)foo;
-    async_object_optional_args_t *args = (async_object_optional_args_t *)(task->args);
+    async_task_t *                task                  = (async_task_t *)foo;
+    async_object_optional_args_t *args                  = (async_object_optional_args_t *)(task->args);
     herr_t                        status;
 
 #ifdef ENABLE_TIMING
@@ -19535,7 +19531,7 @@ H5VL_async_dataset_write(size_t count, void *dset[], hid_t mem_type_id[], hid_t 
     void **        obj = &obj_local; /* Array of object pointers */
     size_t         i;
     herr_t         ret_value = 0;
-    int            merged = 0;
+    int            merged    = 0;
 #if defined(MPI_VERSION) && defined(ENABLE_MERGE_DSET) && !defined(ENABLE_WRITE_MEMCPY)
     H5FD_mpio_xfer_t xfer_mode;
 #endif
@@ -21538,13 +21534,13 @@ get_monotonic_time_ns(uint64_t *now)
 static herr_t
 H5VL_async_request_wait(void *obj, uint64_t timeout, H5VL_request_status_t *status)
 {
-    H5VL_async_t *request = obj;
-    async_task_t *task = request->my_task;
-    async_qhead_t *qhead = &async_instance_g->qhead;
-    hbool_t acquired = false;
-    unsigned int mutex_count = 0;
-    uint64_t start, now;
-    herr_t ret = 0;
+    H5VL_async_t * request     = obj;
+    async_task_t * task        = request->my_task;
+    async_qhead_t *qhead       = &async_instance_g->qhead;
+    hbool_t        acquired    = false;
+    unsigned int   mutex_count = 0;
+    uint64_t       start, now;
+    herr_t         ret = 0;
 
     assert(status);
     if (!task) {
@@ -21560,14 +21556,14 @@ H5VL_async_request_wait(void *obj, uint64_t timeout, H5VL_request_status_t *stat
 
     if (timeout == H5ES_WAIT_FOREVER) {
         retain_async_task(task);
-        ret = block_and_wait_task(task, __func__);
+        ret     = block_and_wait_task(task, __func__);
         *status = request_status(task);
         release_async_task(task, __func__);
         return *status == H5VL_REQUEST_STATUS_IN_PROGRESS ? ret : 0;
     }
 
     if (timeout == 0) {
-        ret = push_task_to_abt_pool(qhead, async_instance_g->pool, __func__);
+        ret     = push_task_to_abt_pool(qhead, async_instance_g->pool, __func__);
         *status = request_status(task);
         return *status == H5VL_REQUEST_STATUS_IN_PROGRESS ? ret : 0;
     }
@@ -21592,8 +21588,8 @@ H5VL_async_request_wait(void *obj, uint64_t timeout, H5VL_request_status_t *stat
         if (elapsed >= timeout)
             break;
 
-        uint64_t remaining = timeout - elapsed;
-        struct timespec pause = {0, (long)(remaining < 1000000 ? remaining : 1000000)};
+        uint64_t        remaining = timeout - elapsed;
+        struct timespec pause     = {0, (long)(remaining < 1000000 ? remaining : 1000000)};
         nanosleep(&pause, NULL);
     }
 
@@ -21656,13 +21652,13 @@ H5VL_async_request_notify(void *obj, H5VL_request_notify_t cb, void *ctx)
 static herr_t
 H5VL_async_request_cancel(void *obj, H5VL_request_status_t *status)
 {
-    H5VL_async_t  *request = obj;
-    async_task_t  *task = request->my_task;
-    async_qhead_t *qhead = &async_instance_g->qhead;
+    H5VL_async_t * request = obj;
+    async_task_t * task    = request->my_task;
+    async_qhead_t *qhead   = &async_instance_g->qhead;
     hid_t          cancel_stack;
-    void          *canceled_args = NULL;
-    void          *saved_state = NULL;
-    void         (*free_args)(void *) = NULL;
+    void *         canceled_args = NULL;
+    void *         saved_state   = NULL;
+    void (*free_args)(void *)    = NULL;
 
     if (!task) {
         if (request->under_object)
@@ -21676,8 +21672,8 @@ H5VL_async_request_cancel(void *obj, H5VL_request_status_t *status)
     cancel_stack = H5Ecreate_stack();
     if (cancel_stack < 0)
         return -1;
-    if (H5Epush(cancel_stack, __FILE__, __func__, __LINE__, async_error_class_g,
-                H5E_VOL, H5E_CANTOPERATE, "Asynchronous request canceled") < 0) {
+    if (H5Epush(cancel_stack, __FILE__, __func__, __LINE__, async_error_class_g, H5E_VOL, H5E_CANTOPERATE,
+                "Asynchronous request canceled") < 0) {
         H5Eclose_stack(cancel_stack);
         return -1;
     }
@@ -21697,22 +21693,22 @@ H5VL_async_request_cancel(void *obj, H5VL_request_status_t *status)
             /* Detach unexecuted payloads before publishing completion. HDF5
              * cleanup may invoke callbacks and must run outside the queue lock. */
             if (task->free_args) {
-                free_args = task->free_args;
+                free_args     = task->free_args;
                 canceled_args = task->args;
-                task->args = NULL;
+                task->args    = NULL;
             }
-            saved_state = task->h5_state;
-            task->h5_state = NULL;
+            saved_state     = task->h5_state;
+            task->h5_state  = NULL;
             task->err_stack = cancel_stack;
-            cancel_stack = H5I_INVALID_HID;
-            task->canceled = true;
+            cancel_stack    = H5I_INVALID_HID;
+            task->canceled  = true;
             publish_task_completion(task);
             *status = H5VL_REQUEST_STATUS_CANCELED;
 
             if (task->func == async_file_create_fn || task->func == async_file_open_fn) {
                 async_task_t *next = task->next;
-                if (next && !next->in_abt_pool && !next->is_done &&
-                    next->func == async_file_optional_fn && next->async_obj == task->async_obj) {
+                if (next && !next->in_abt_pool && !next->is_done && next->func == async_file_optional_fn &&
+                    next->async_obj == task->async_obj) {
                     next->canceled = true;
                     publish_task_completion(next);
                 }
@@ -21853,8 +21849,7 @@ H5VL_async_request_free(void *obj)
 
     if (task) {
         // A completed file-close task still has its queue reference.
-        if (task->func == async_file_close_fn && task->is_done &&
-            remove_task_from_queue(task) == 0) {
+        if (task->func == async_file_close_fn && task->is_done && remove_task_from_queue(task) == 0) {
             if (request_status(task) == H5VL_REQUEST_STATUS_SUCCEED)
                 H5VL_async_free_obj(o->file_async_obj, __func__);
             release_async_task(task, __func__);
