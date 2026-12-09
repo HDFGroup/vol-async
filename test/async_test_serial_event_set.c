@@ -117,10 +117,10 @@ main(int argc, char *argv[])
     }
 
     // attribute async test
-    attr0 = H5Acreate_async(dset0_id, "attr_0", H5T_NATIVE_INT, attr_space, H5P_DEFAULT, H5P_DEFAULT, es_id);
+    attr0 = H5Acreate_async(dset0_id, "attr_0", H5T_NATIVE_SHORT, attr_space, H5P_DEFAULT, H5P_DEFAULT, es_id);
     attr1 = H5Acreate_async(dset1_id, "attr_1", H5T_NATIVE_INT, attr_space, H5P_DEFAULT, H5P_DEFAULT, es_id);
 
-    attr_data0 = 123456;
+    attr_data0 = 23456;
     attr_data1 = -654321;
     H5Awrite_async(attr0, H5T_NATIVE_INT, &attr_data0, es_id);
     H5Awrite_async(attr1, H5T_NATIVE_INT, &attr_data1, es_id);
@@ -151,6 +151,19 @@ main(int argc, char *argv[])
         ret = -1;
         goto done;
     }
+    /* An opened attribute has no extent cached from the create call. */
+    attr0 = H5Aopen(dset0_id, "attr_0", H5P_DEFAULT);
+    attr_data0 = -23456;
+    if (attr0 < 0 || H5Awrite_async(attr0, H5T_NATIVE_INT, &attr_data0, es_id) < 0 ||
+        H5Aread_async(attr0, H5T_NATIVE_INT, &attr_read_data0, es_id) < 0 ||
+        H5Aclose_async(attr0, es_id) < 0 ||
+        H5ESwait(es_id, H5ES_WAIT_FOREVER, &num_in_progress, &op_failed) < 0 ||
+        num_in_progress || op_failed || attr_read_data0 != attr_data0) {
+        fprintf(stderr, "Error reading back the converted value of the reopened attribute\n");
+        ret = -1;
+        goto done;
+    }
+
     if (print_dbg_msg)
         fprintf(stderr, "H5Aread data verified\n");
 

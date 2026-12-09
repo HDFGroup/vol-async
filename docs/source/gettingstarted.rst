@@ -258,7 +258,7 @@ Applications may choose to have async VOL to manage the write buffer consistency
 
 .. code-block::
 
-    Add -DCMAKE_ENABLE_WRITE_MEMCPY=1 to the cmake command
+    Add -DENABLE_WRITE_MEMCPY=ON to the cmake command
 
 5.2 Building with Makefile
 
@@ -266,11 +266,11 @@ Applications may choose to have async VOL to manage the write buffer consistency
 
     Add -DENABLE_WRITE_MEMCPY=1 to the end of the CFLAGS line in src/Makefile
 
-.. note::
-    Async vol checks available system memory before its double buffer allocation at runtime, using get_avphys_pages() and sysconf().
-    When there is not enough memory for duplicating the current write buffer, it will not allocate memory and force the current write to be synchronous.
-
-With the double buffering enabled, users can also specify how much memory is allowed for async VOL to allocate, with can be set through an environment variable. When the limit is reached during runtime, async VOL will skip the memory allocation and execute the write synchronously, until previous duplicated buffers are freed after their operation completed.
+Async VOL copies write data using the memory datatype and the selected elements.
+If it cannot safely copy the buffer, or if the copy would exceed the memory
+budget or available system memory, the write completes before returning to the
+caller. With copying enabled, the budget can be set using
+``HDF5_ASYNC_MAX_MEM_MB``.
 
 .. code-block::
 
