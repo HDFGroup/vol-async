@@ -88,6 +88,15 @@ foreach(test ${tests} ${tests_p})
     )
 endforeach()
 
+# Exercise direct metadata calls immediately after asynchronous file creation.
+add_test(NAME async_test_mdset_direct_metadata COMMAND async_test_serial_mdset.exe)
+get_property(mdset_env TEST async_test_serial_mdset PROPERTY ENVIRONMENT)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/direct_metadata")
+set_tests_properties(async_test_mdset_direct_metadata PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/direct_metadata"
+    ENVIRONMENT "${mdset_env};HDF5_ASYNC_DISABLE_IMPLICIT_NON_DSET_RW=1"
+)
+
 # Option2: Test all executables in one Python script.
 # This will not work because pytest.py uses a fixed path.
 # add_test(check_serial ${CMAKE_CURRENT_SOURCE_DIR}/pytest.py)
