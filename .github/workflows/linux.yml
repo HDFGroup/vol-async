@@ -89,7 +89,7 @@ jobs:
           
           date
           # Run serial and parallel tests
-          make check
+          make check CHECK_ARGS='-m 2'
           date
           
           # Test with async VOL double buffering
@@ -102,7 +102,7 @@ jobs:
           date
           make clean
           make
-          make check
+          make check CHECK_ARGS='-m 2'
           date
 
   vol-async-hdf5-1_14-cmake:

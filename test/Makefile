@@ -52,7 +52,7 @@ DBG = $(SRC:.c=.exe.dSYM)
 all: $(EXE)
 
 check: all
-	python3 ./pytest.py -p
+	python3 ./pytest.py -p $(CHECK_ARGS)
 
 check_serial: all
 	python3 ./pytest.py

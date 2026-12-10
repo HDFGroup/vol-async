@@ -44,7 +44,7 @@ DBG = $(SRC:.c=.exe.dSYM)
 all: $(EXE)
 
 check: all
-	./pytest.py -p
+	./pytest.py -p $(CHECK_ARGS)
 
 check_serial: all
 	./pytest.py

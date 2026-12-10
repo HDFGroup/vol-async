@@ -44,6 +44,13 @@ def guess_mpi_cmd(mpi_tasks, cpu_allocation, verbose):
 
     return mpirun_cmd
 
+def print_failure_logs():
+    for path in ('async_vol_test.out', 'async_vol_test.err'):
+        with open(path, errors='replace') as log:
+            print(path, file=sys.stderr)
+            for line in log:
+                print(line, end='', file=sys.stderr)
+
 #------------------------------------------------
 def main_test(mpi_tasks=0, cpu_allocation="", run_parallel=False, verbose=False):
 
@@ -94,6 +101,7 @@ def main_test(mpi_tasks=0, cpu_allocation="", run_parallel=False, verbose=False)
         if status.returncode!=0:
             print('ERROR: Test', test_case, ': returned non-zero exit status=', status.returncode, 'aborting test')
             print('run_cmd=', run_cmd)
+            print_failure_logs()
             return False 
 
         if success:        
@@ -129,7 +137,8 @@ def main_test(mpi_tasks=0, cpu_allocation="", run_parallel=False, verbose=False)
             if status.returncode!=0:
                 print('ERROR: Test', test_case, ': returned non-zero exit status=', status.returncode, 'aborting test')
                 print('run_cmd=', run_cmd)
-                return False 
+                print_failure_logs()
+                return False
 
             if success:        
                 print('Test #', num_test, ":", test_case, 'PASSED')
