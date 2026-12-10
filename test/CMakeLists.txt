@@ -97,6 +97,9 @@ set_tests_properties(async_test_mdset_direct_metadata PROPERTIES
     ENVIRONMENT "${mdset_env};HDF5_ASYNC_DISABLE_IMPLICIT_NON_DSET_RW=1"
 )
 
+add_test(NAME async_test_failed_file_open COMMAND async_test_close_lifetime.exe failed-open)
+set_tests_properties(async_test_failed_file_open PROPERTIES ENVIRONMENT "${mdset_env}")
+
 # Option2: Test all executables in one Python script.
 # This will not work because pytest.py uses a fixed path.
 # add_test(check_serial ${CMAKE_CURRENT_SOURCE_DIR}/pytest.py)

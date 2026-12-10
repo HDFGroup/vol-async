@@ -2,13 +2,40 @@
 #include <stdlib.h>
 #include "hdf5.h"
 
+static int
+check_failed_file_open(void)
+{
+    /* H5Fopen_async submits both an open and a post-open request. */
+    hid_t  events = H5EScreate();
+    hid_t  file   = H5Fopen_async("absent-directory/missing.h5", H5F_ACC_RDONLY, H5P_DEFAULT, events);
+    size_t count, cleared;
+    if (file < 0 || H5ESget_count(events, &count) < 0 || count != 2 || H5Fclose_async(file, events) < 0)
+        return 1;
+    for (unsigned attempt = 0; count && attempt < 3; attempt++) {
+        H5ES_err_info_t errors[3];
+        hbool_t         failed;
+        if (H5ESwait(events, H5ES_WAIT_FOREVER, &count, &failed) < 0 || !failed ||
+            H5ESget_err_info(events, 3, errors, &cleared) < 0 || !cleared ||
+            H5ESfree_err_info(cleared, errors) < 0 || H5ESget_count(events, &count) < 0)
+            return 1;
+    }
+    return count || H5ESclose(events) < 0;
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
     hid_t   fapl, file, group, events, missing;
     herr_t  status;
     size_t  count;
     hbool_t failed;
+
+    if (argc == 2) {
+        (void)argv;
+        if (setenv("HDF5_ASYNC_DISABLE_IMPLICIT_NON_DSET_RW", "1", 1) != 0)
+            return 1;
+        return check_failed_file_open();
+    }
 
     /* Hold the group close in the queue until the application waits. */
     if (setenv("HDF5_ASYNC_EXE_FCLOSE", "1", 1) != 0)

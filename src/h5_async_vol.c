@@ -13002,7 +13002,8 @@ async_file_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
 
     /* Wait if blocking is needed */
     if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
+        /* A completed post-open error belongs to its accepted event-set request. */
+        if (block_and_wait_task(async_task, __func__) < 0 && (!req || !async_task->is_done))
             goto error;
     }
 
