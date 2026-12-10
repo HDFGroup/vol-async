@@ -4826,6 +4826,10 @@ wait_for_new_object(H5VL_async_t *obj, async_task_t *task, void **req, const cha
     if (status < 0)
         async_instance_g->start_abt_push = async_instance_g->prev_push_state;
     if (status < 0 && task->is_done) {
+        /* No file handle will exist to retire this file's queue entry. */
+        if ((task->func == async_file_open_fn || task->func == async_file_create_fn) &&
+            remove_task_from_queue(task) == 0)
+            release_async_task(task, caller);
         H5VL_async_free_obj(obj, caller);
         if (req && *req) {
             H5VL_async_free_obj(*req, caller);
@@ -12885,9 +12889,10 @@ async_file_optional(task_type_t qtype, async_instance_t *aid, H5VL_async_t *pare
     async_task_t *              async_task  = NULL;
     async_file_optional_args_t *args        = NULL;
     bool                        lock_parent = false;
-    bool                        is_blocking = false;
-    hbool_t                     acquired    = false;
-    unsigned int                mutex_count = 1;
+    /* Direct metadata calls in dataset-I/O-only mode need a fully opened file. */
+    bool    is_blocking = aid->disable_implicit_nondrw && opt_args->op_type == H5VL_NATIVE_FILE_POST_OPEN;
+    hbool_t acquired    = false;
+    unsigned int mutex_count = 1;
 
     func_enter(__func__, NULL);
 
@@ -13204,8 +13209,18 @@ file_close_needs_id(H5VL_async_t *file, hid_t dxpl_id)
             terminal) {
             if (terminal->value != H5_VOL_NATIVE)
                 wait = false;
-            else if (H5VLfile_get(file->under_object, file->under_vol_id, &args, dxpl_id, NULL) >= 0)
-                wait = (intent & H5F_ACC_RDWR) != 0;
+            else if (H5VLfile_get(file->under_object, file->under_vol_id, &args, dxpl_id, NULL) >= 0 &&
+                     !(intent & H5F_ACC_RDWR)) {
+                /* A read-only semi-close also needs the ID if HDF5 rejects the close. */
+                H5F_close_degree_t degree;
+                args.op_type = H5VL_FILE_GET_FAPL;
+                if (H5VLfile_get(file->under_object, file->under_vol_id, &args, dxpl_id, NULL) >= 0) {
+                    hid_t fapl = args.args.get_fapl.fapl_id;
+                    if (H5Pget_fclose_degree(fapl, &degree) >= 0)
+                        wait = degree == H5F_CLOSE_SEMI;
+                    H5Pclose(fapl);
+                }
+            }
         }
     }
     H5E_END_TRY

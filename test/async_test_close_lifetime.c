@@ -17,7 +17,7 @@ main(void)
     if (fapl < 0 || H5Pset_fclose_degree(fapl, H5F_CLOSE_SEMI) < 0)
         return 1;
     file = H5Fcreate("async_close_lifetime.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl);
-    if (file < 0 || H5Pclose(fapl) < 0)
+    if (file < 0)
         return 1;
     group  = H5Gcreate2(file, "group", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
     events = H5EScreate();
@@ -42,8 +42,22 @@ main(void)
         return 1;
     }
     if (H5Fclose_async(file, events) < 0 || H5ESwait(events, H5ES_WAIT_FOREVER, &count, &failed) < 0 ||
-        failed || count != 0 || H5ESclose(events) < 0) {
+        failed || count != 0) {
         fprintf(stderr, "Retrying the file close after group close failed\n");
+        return 1;
+    }
+    file = H5Fopen("async_close_lifetime.h5", H5F_ACC_RDONLY, fapl);
+    if (file < 0 || H5Pclose(fapl) < 0 || (group = H5Gopen2(file, "group", H5P_DEFAULT)) < 0)
+        return 1;
+    H5E_BEGIN_TRY
+    {
+        status = H5Fclose_async(file, events);
+    }
+    H5E_END_TRY
+    if (status >= 0 || H5Iis_valid(file) <= 0 || H5Gclose(group) < 0 || H5Fclose_async(file, events) < 0 ||
+        H5ESwait(events, H5ES_WAIT_FOREVER, &count, &failed) < 0 || failed || count != 0 ||
+        H5ESclose(events) < 0) {
+        fprintf(stderr, "A read-only semi-close must also be retryable\n");
         return 1;
     }
     return 0;

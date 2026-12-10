@@ -68,8 +68,8 @@ When the underlying native HDF5 file is writable, ``H5Fclose_async`` waits
 for the close to finish before returning, even with a single file handle.
 This keeps the file ID available if HDF5 needs it to flush a shared file.
 The close also waits when the connector cannot determine the access mode,
-including when the underlying open is still pending. If a writable native
-file rejects the close because its close degree is ``H5F_CLOSE_SEMI``
+including when the underlying open is still pending. A native file opened with ``H5F_CLOSE_SEMI`` also waits when read-only.
+If a native file rejects the close because its close degree is ``H5F_CLOSE_SEMI``
 and objects remain open, close those objects and retry with the same file ID.
 
 ----------------

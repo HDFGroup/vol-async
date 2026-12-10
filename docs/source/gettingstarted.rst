@@ -311,3 +311,6 @@ Async VOL has overhead to manage the asynchronous I/O tasks, and if an applicati
 
    export HDF5_ASYNC_DISABLE_IMPLICIT_NON_DSET_RW=1
 
+In this mode, file initialization finishes before an open or create returns,
+so metadata operations can use the underlying file immediately.
+
