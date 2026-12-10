@@ -266,9 +266,12 @@ Applications may choose to have async VOL to manage the write buffer consistency
 
 5.2 Building with Makefile
 
-.. code-block::
+Set the same preprocessor flag before building the connector and its tests.
+Clean both builds when switching modes.
 
-    Add -DENABLE_WRITE_MEMCPY=1 to the end of the CFLAGS line in src/Makefile
+.. code-block:: sh
+
+    export CPPFLAGS="${CPPFLAGS} -DENABLE_WRITE_MEMCPY=1"
 
 Async VOL copies write data using the memory datatype and the selected elements.
 If it cannot safely copy the buffer, or if the copy would exceed the memory

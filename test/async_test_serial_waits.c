@@ -1,6 +1,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "hdf5.h"
 #include "h5_async_lib.h"
@@ -66,17 +67,18 @@ main(void)
         goto done;
 
     dset = H5Dcreate2(file_b, "value", H5T_NATIVE_INT, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-    if (dset < 0 || H5Pset_dxpl_delay(dxpl, 500000) < 0 ||
+    if (dset < 0 || H5Pset_dxpl_pause(dxpl, true) < 0 ||
         H5Dwrite_async(dset, H5T_NATIVE_INT, space, space, dxpl, &original, events) < 0)
         goto done;
 
+    paused = true;
     if (H5ESwait(events, 1000000, &pending, &failed) < 0 || failed || pending != 1) {
-        fprintf(stderr, "A finite event-set wait should leave the delayed write pending\n");
+        fprintf(stderr, "A finite event-set wait should leave the paused write pending\n");
         goto done;
     }
     if (H5Fwait(file_a, dxpl) < 0 || H5ESwait(events, H5ES_WAIT_NONE, &pending, &failed) < 0 || failed ||
         pending != 1) {
-        fprintf(stderr, "Waiting for file A should leave file B's delayed write pending\n");
+        fprintf(stderr, "Waiting for file A should leave file B's paused write pending\n");
         goto done;
     }
     if (H5ESwait(events, H5ES_WAIT_FOREVER, &pending, &failed) < 0 || failed || pending)
@@ -92,7 +94,7 @@ main(void)
 #endif
 
     if (H5ESregister_complete_func(events, record_cancellation, &canceled) < 0 ||
-        H5Pset_dxpl_delay(dxpl, 0) < 0 || H5Pset_dxpl_pause(dxpl, true) < 0)
+        H5Pset_dxpl_pause(dxpl, true) < 0)
         goto done;
     paused = true;
     if (H5Dwrite_async(dset, H5T_NATIVE_INT, space, space, dxpl, &replacement, events) < 0 ||
@@ -111,6 +113,10 @@ main(void)
         fprintf(stderr, "Canceling a queued read should release its copied transfer list\n");
         goto done;
     }
+    if (H5Dread(dset, H5T_NATIVE_INT, space, space, H5P_DEFAULT, &result) < 0 || result != original) {
+        fprintf(stderr, "The canceled write changed the dataset\n");
+        goto done;
+    }
 #ifdef ENABLE_WRITE_MEMCPY
     /* The earlier scalar write occupied part of the limit. A subsequent
      * full-budget write can remain paused only if cancellation refunded it. */
@@ -119,15 +125,45 @@ main(void)
         fprintf(stderr, "The full copy budget should be available before file close\n");
         goto done;
     }
+
+    /* Fill the budget, then submit a scalar that must finish before returning. */
+    static unsigned char readback[sizeof(buffer)];
+    memset(buffer, 0x37, sizeof(buffer));
+    if (H5Dwrite_async(bulk, H5T_NATIVE_UCHAR, bulk_space, bulk_space, dxpl, buffer, events) < 0 ||
+        H5ESwait(events, H5ES_WAIT_NONE, &pending, &failed) < 0 || failed || pending != 1 ||
+        H5Dwrite_async(dset, H5T_NATIVE_INT, space, space, dxpl, &replacement, events) < 0 ||
+        H5ESwait(events, H5ES_WAIT_NONE, &pending, &failed) < 0 || failed || pending ||
+        H5Dread(dset, H5T_NATIVE_INT, space, space, H5P_DEFAULT, &result) < 0 || result != replacement ||
+        H5Dread(bulk, H5T_NATIVE_UCHAR, bulk_space, bulk_space, H5P_DEFAULT, readback) < 0 ||
+        memcmp(buffer, readback, sizeof(buffer))) {
+        fprintf(stderr, "Over-budget write failed to complete both writes with the expected data\n");
+        goto done;
+    }
+
+    /* Two copies in one request together occupy the whole budget. */
+    const hsize_t start = 0, prefix = extent - sizeof(original);
+    hid_t         datasets[] = {bulk, dset}, types[] = {H5T_NATIVE_UCHAR, H5T_NATIVE_INT};
+    hid_t         spaces[] = {bulk_space, space};
+    const void *  values[] = {buffer, &original};
+    memset(buffer, 0x52, prefix);
+    if (H5Sselect_hyperslab(bulk_space, H5S_SELECT_SET, &start, NULL, &prefix, NULL) < 0 ||
+        H5Dwrite_multi_async(2, datasets, types, spaces, spaces, dxpl, values, events) < 0 ||
+        H5ESwait(events, H5ES_WAIT_NONE, &pending, &failed) < 0 || failed || pending != 1 ||
+        H5ESwait(events, H5ES_WAIT_FOREVER, &pending, &failed) < 0 || failed || pending ||
+        H5Dread(dset, H5T_NATIVE_INT, space, space, H5P_DEFAULT, &result) < 0 || result != original ||
+        H5Sselect_all(bulk_space) < 0 ||
+        H5Dread(bulk, H5T_NATIVE_UCHAR, bulk_space, bulk_space, H5P_DEFAULT, readback) < 0 ||
+        memcmp(buffer, readback, sizeof(buffer)) ||
+        H5Dwrite_async(bulk, H5T_NATIVE_UCHAR, bulk_space, bulk_space, dxpl, buffer, events) < 0 ||
+        H5EScancel(events, &pending, &failed) < 0 || failed || pending || canceled != 4) {
+        fprintf(stderr, "Multi-dataset write failed to release its full copy budget\n");
+        goto done;
+    }
 #endif
 
     if (H5Fstart(file_b, H5P_DEFAULT) < 0)
         goto done;
-    paused = false;
-    if (H5Dread(dset, H5T_NATIVE_INT, space, space, H5P_DEFAULT, &result) < 0 || result != original) {
-        fprintf(stderr, "The canceled write changed the dataset\n");
-        goto done;
-    }
+    paused   = false;
     reopened = H5Freopen(file_b);
     if (reopened < 0 || (reopened_dset = H5Dopen2(reopened, "value", H5P_DEFAULT)) < 0)
         goto done;

@@ -62,7 +62,7 @@ jobs:
           
           # Compile Asynchronous VOL connector
           cd $VOL_DIR/src
-          tail -n 48 Makefile.summit > Makefile
+          cp Makefile.summit Makefile
           make
           
       - name: Compile and Test Vol-Async
@@ -83,7 +83,7 @@ jobs:
           export HDF5_VOL_CONNECTOR="async under_vol=0;under_info={}"
           
           # Makefile
-          tail -n 47 Makefile.summit > Makefile
+          cp Makefile.summit Makefile
           export LD_PRELOAD=$mydir/argobots/lib/libabt.so
           make
           
@@ -94,8 +94,7 @@ jobs:
           
           # Test with async VOL double buffering
           cd ../src
-          sed -i "s/CFLAGS =/CFLAGS = -DENABLE_WRITE_MEMCPY=1 /g" ./Makefile
-          cat Makefile
+          export CPPFLAGS="${CPPFLAGS} -DENABLE_WRITE_MEMCPY=1"
           make clean
           make
           cd ../test
