@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include "hdf5.h"
+#include "h5_async_lib.h"
 
 /* #define DIMLEN 1024 */
 #define DIMLEN 4
@@ -148,13 +149,22 @@ main(int argc, char *argv[])
 
     if (print_dbg_msg)
         fprintf(stderr, "H5Dread multi start\n");
-    status = H5Dread_multi_async(2, dset_ids, mem_type_ids, mspace_id, fspace_id, H5P_DEFAULT,
+    hid_t paused_dxpl = H5Pcreate(H5P_DATASET_XFER);
+    if (paused_dxpl < 0 || H5Pset_dxpl_pause(paused_dxpl, true) < 0)
+        return 1;
+    read_buf[1][1] = -1;
+    status         = H5Dread_multi_async(2, dset_ids, mem_type_ids, mspace_id, fspace_id, paused_dxpl,
                                  (void **)read_buf, es_id);
     if (status < 0) {
         fprintf(stderr, "Error with dset 0 read\n");
         ret = -1;
         goto done;
     }
+    if (H5Dwait(dset_ids[1], paused_dxpl) < 0 || read_buf[1][1] != 2) {
+        fprintf(stderr, "Waiting on the second dataset missed the multi-dataset read\n");
+        ret = -1;
+    }
+    H5Pclose(paused_dxpl);
     if (print_dbg_msg)
         fprintf(stderr, "H5Dread multi done\n");
     if (print_dbg_msg)

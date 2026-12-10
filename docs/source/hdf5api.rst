@@ -41,6 +41,10 @@ The EventSet APIs can be used to create, manage, and retrieve information from a
     // H5ESfree_err_info frees the error info
     herr_t H5ESfree_err_info(size_t num_err_info, H5ES_err_info_t err_info[]);
 
+Accepted object close requests run to completion because HDF5 has already
+released the public object ID. ``H5EScancel`` counts these requests in
+``num_not_canceled``.
+
 Explicit Asynchronous I/O APIs
 ------------------------------
 The explicit asynchronous I/O APIs looks very similar to the original synchronous HDF5 I/O functions, they have "_async" as the suffix in the function names, and have an additional event set ID added as the last parameter.
@@ -64,7 +68,9 @@ When the underlying native HDF5 file is writable, ``H5Fclose_async`` waits
 for the close to finish before returning, even with a single file handle.
 This keeps the file ID available if HDF5 needs it to flush a shared file.
 The close also waits when the connector cannot determine the access mode,
-including when the underlying open is still pending.
+including when the underlying open is still pending. If a writable native
+file rejects the close because its close degree is ``H5F_CLOSE_SEMI``
+and objects remain open, close those objects and retry with the same file ID.
 
 ----------------
 Group operations

@@ -173,6 +173,8 @@ typedef struct async_task_t {
     struct H5VL_async_t * parent_obj;  /* pointer back to the parent async object */
     struct H5VL_async_t **parent_objs; /* pointer back to the parent async object when multi-dset is used*/
 
+    size_t parent_count;
+
     clock_t create_time;
     clock_t start_time;
     clock_t end_time;
@@ -2549,8 +2551,14 @@ task_matches_wait(async_task_t *task, H5VL_async_t *obj, bool file_scope)
 {
     if (task->is_done)
         return false;
-    if (!file_scope)
-        return task->async_obj == obj;
+    if (!file_scope) {
+        if (task->async_obj == obj)
+            return true;
+        for (size_t i = 1; i < task->parent_count; i++)
+            if (task->parent_objs[i] == obj)
+                return true;
+        return false;
+    }
     return task->file_scope == obj->file_scope ||
            (task->other_file_scope && task->other_file_scope == obj->file_scope);
 }
@@ -4810,6 +4818,23 @@ block_and_wait_task(async_task_t *async_task, const char *call_func)
     return ret_val;
 }
 
+/* A failed blocking create/open returns neither the new object nor its request. */
+static herr_t
+wait_for_new_object(H5VL_async_t *obj, async_task_t *task, void **req, const char *caller)
+{
+    herr_t status = block_and_wait_task(task, caller);
+    if (status < 0)
+        async_instance_g->start_abt_push = async_instance_g->prev_push_state;
+    if (status < 0 && task->is_done) {
+        H5VL_async_free_obj(obj, caller);
+        if (req && *req) {
+            H5VL_async_free_obj(*req, caller);
+            *req = NULL;
+        }
+    }
+    return status;
+}
+
 herr_t
 H5VL_async_task_wait(async_task_t *task)
 {
@@ -5129,8 +5154,8 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
 
     /* Wait if blocking is needed */
     if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
-            goto error;
+        if (wait_for_new_object(async_obj, async_task, req, __func__) < 0)
+            return NULL;
     }
 
     // Restore async operation state
@@ -5460,8 +5485,8 @@ async_attr_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc_
 
     /* Wait if blocking is needed */
     if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
-            goto error;
+        if (wait_for_new_object(async_obj, async_task, req, __func__) < 0)
+            return NULL;
     }
 
     // Restore async operation state
@@ -7588,8 +7613,8 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
 
     /* Wait if blocking is needed */
     if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
-            goto error;
+        if (wait_for_new_object(async_obj, async_task, req, __func__) < 0)
+            return NULL;
     }
 
     // Restore async operation state
@@ -7895,8 +7920,8 @@ async_dataset_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *paren
 
     /* Wait if blocking is needed */
     if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
-            goto error;
+        if (wait_for_new_object(async_obj, async_task, req, __func__) < 0)
+            return NULL;
     }
 
     // Restore async operation state
@@ -8177,6 +8202,7 @@ async_dataset_read(async_instance_t *aid, size_t count, H5VL_async_t **parent_ob
     async_task->async_obj    = parent_obj[0];
     async_task->parent_obj   = parent_obj[0];
     async_task->parent_objs  = (struct H5VL_async_t **)calloc(count, sizeof(struct H5VL_async_t *));
+    async_task->parent_count = count;
     for (size_t i = 0; i < count; i++)
         async_task->parent_objs[i] = parent_obj[i];
 
@@ -8614,6 +8640,7 @@ async_dataset_write(async_instance_t *aid, size_t count, H5VL_async_t **parent_o
     async_task->parent_objs  = calloc(count, sizeof(*async_task->parent_objs));
     if (!async_task->parent_objs)
         goto error;
+    async_task->parent_count = count;
     for (size_t i = 0; i < count; i++)
         async_task->parent_objs[i] = parent_obj[i];
 
@@ -10110,8 +10137,8 @@ async_datatype_commit(async_instance_t *aid, H5VL_async_t *parent_obj, const H5V
 
     /* Wait if blocking is needed */
     if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
-            goto error;
+        if (wait_for_new_object(async_obj, async_task, req, __func__) < 0)
+            return NULL;
     }
 
     // Restore async operation state
@@ -10417,8 +10444,8 @@ async_datatype_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_
 
     /* Wait if blocking is needed */
     if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
-            goto error;
+        if (wait_for_new_object(async_obj, async_task, req, __func__) < 0)
+            return NULL;
     }
 
     // Restore async operation state
@@ -11833,8 +11860,8 @@ async_file_create(async_instance_t *aid, const char *name, unsigned flags, hid_t
 
     /* Wait if blocking is needed */
     if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
-            goto error;
+        if (wait_for_new_object(async_obj, async_task, req, __func__) < 0)
+            return NULL;
     }
 
     // Restore async operation state
@@ -12137,8 +12164,8 @@ async_file_open(task_type_t qtype, async_instance_t *aid, const char *name, unsi
 
     /* Wait if blocking is needed */
     if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
-            goto error;
+        if (wait_for_new_object(async_obj, async_task, req, __func__) < 0)
+            return NULL;
     }
 
     // Restore async operation state
@@ -13194,6 +13221,7 @@ async_file_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
     bool                     lock_parent = false;
     bool                     is_blocking = false;
     bool                     wait_for_id = false;
+    bool                     submitted   = false;
     hbool_t                  acquired    = false;
     unsigned int             mutex_count = 1;
 
@@ -13321,6 +13349,7 @@ async_file_close(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent_
         goto error;
     }
     lock_parent = false;
+    submitted   = true;
 
     if (aid->ex_delay == false && !async_instance_g->pause) {
         aid->start_abt_push = true;
@@ -13337,9 +13366,22 @@ wait:
     aid->start_abt_push = true;
     /* Wait if blocking is needed */
     if (is_blocking || wait_for_id) {
-        /* An accepted async request reports its completed close error in the event set. */
-        if (block_and_wait_task(async_task, __func__) < 0 && (is_blocking || !async_task->is_done))
-            goto error;
+        if (block_and_wait_task(async_task, __func__) < 0) {
+            /* A native close can reject a live file (e.g. H5F_CLOSE_SEMI).
+             * Keep the file ID usable so the application can retry. */
+            if (submitted && async_task->is_done && parent_obj->under_object) {
+                parent_obj->close_task = NULL;
+                if (req && *req) {
+                    H5VL_async_free_obj(*req, __func__);
+                    *req = NULL;
+                }
+                if (remove_task_from_queue(async_task) == 0)
+                    release_async_task(async_task, __func__);
+                return -1;
+            }
+            if (is_blocking || !async_task->is_done)
+                goto error;
+        }
     }
 
     func_leave(__func__);
@@ -13658,8 +13700,8 @@ async_group_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_l
 
     /* Wait if blocking is needed */
     if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
-            goto error;
+        if (wait_for_new_object(async_obj, async_task, req, __func__) < 0)
+            return NULL;
     }
 
     // Restore async operation state
@@ -13967,8 +14009,8 @@ async_group_open(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_loc
 
     /* Wait if blocking is needed */
     if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
-            goto error;
+        if (wait_for_new_object(async_obj, async_task, req, __func__) < 0)
+            return NULL;
     }
 
     // Restore async operation state
@@ -17179,8 +17221,8 @@ async_object_open(task_type_t qtype, async_instance_t *aid, H5VL_async_t *parent
 
     /* Wait if blocking is needed */
     if (is_blocking) {
-        if (block_and_wait_task(async_task, __func__) < 0)
-            goto error;
+        if (wait_for_new_object(async_obj, async_task, req, __func__) < 0)
+            return NULL;
     }
 
     // Restore async operation state
@@ -19658,7 +19700,7 @@ H5VL_async_dataset_optional(void *obj, H5VL_optional_args_t *args, hid_t dxpl_id
  *-------------------------------------------------------------------------
  */
 static inline int
-H5VL_async_has_pending_dset_ops(void *dset_obj, const char *func_name)
+H5VL_async_has_pending_dset_ops(H5VL_async_t *dset_obj, const char *func_name)
 {
     int           ret_value = 0;
     async_task_t *task_elt;
@@ -19672,7 +19714,7 @@ H5VL_async_has_pending_dset_ops(void *dset_obj, const char *func_name)
 
     DL_FOREACH(async_instance_g->qhead.queue, task_elt)
     {
-        if (task_elt->async_obj->under_object == dset_obj) {
+        if (task_matches_wait(task_elt, dset_obj, false)) {
             ret_value = 1;
             func_log(__func__, "has pending dset ops, use async dset close");
             break;
@@ -19716,7 +19758,7 @@ H5VL_async_dataset_close(void *dset, hid_t dxpl_id, void **req)
     H5VL_async_dxpl_set_pause(dxpl_id);
 
     if (H5VL_async_is_implicit_disabled(DSET_OP, __func__) &&
-        H5VL_async_has_pending_dset_ops(o->under_object, __func__) == 0) {
+        H5VL_async_has_pending_dset_ops(o, __func__) == 0) {
         ret_value = H5VLdataset_close(o->under_object, o->under_vol_id, dxpl_id, req);
 
         /* Check for async request */
@@ -21618,12 +21660,13 @@ H5VL_async_request_cancel(void *obj, H5VL_request_status_t *status)
 
     *status = request_status(task);
     if (*status == H5VL_REQUEST_STATUS_IN_PROGRESS) {
-        if (task->in_abt_pool || task->func == async_file_optional_fn)
+        /* HDF5 has already consumed the public ID for an accepted close.
+         * Its worker must run to release the underlying object. */
+        if (task->in_abt_pool || task->func == async_file_optional_fn || task->func == async_file_close_fn ||
+            task->func == async_dataset_close_fn || task->func == async_group_close_fn ||
+            task->func == async_attr_close_fn || task->func == async_datatype_close_fn)
             *status = H5VL_REQUEST_STATUS_CANT_CANCEL;
         else {
-            if (task->func == async_file_close_fn && task->async_obj->close_task == task)
-                task->async_obj->close_task = NULL;
-
             /* Detach unexecuted payloads before publishing completion. HDF5
              * cleanup may invoke callbacks and must run outside the queue lock. */
             if (task->free_args) {

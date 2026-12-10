@@ -30,6 +30,7 @@ set(tests
     async_test_serial_event_set_error_stack
     async_test_serial_mdset
     async_test_serial_waits
+    async_test_close_lifetime
     async_test_cross_file_wait
     async_test_compression
 )
