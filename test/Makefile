@@ -37,6 +37,8 @@ SRC = async_test_serial.c async_test_serial2.c async_test_multifile.c async_test
       async_test_parallel.c async_test_parallel2.c async_test_parallel3.c async_test_parallel4.c async_test_parallel5.c \
       async_test_parallel_merge.c async_test_compression.c
 
+SRC += async_test_serial_waits.c async_test_close_lifetime.c async_test_cross_file_wait.c
+
 OBJ = $(SRC:.c=.o)
 EXE = $(SRC:.c=.exe)
 DBG = $(SRC:.c=.exe.dSYM)
@@ -45,14 +47,14 @@ DBG = $(SRC:.c=.exe.dSYM)
 .SUFFIXES: .exe
 
 .c.exe: $(ASYNC_DIR)/$(DYNLIB) $(ASYNC_DIR)/$(STATLIB)
-	$(CC) $(CFLAGS) $^ -o $*.exe $(LDFLAGS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $*.exe $(LDFLAGS)
 
 all: $(EXE)
 
-check: 
-	python3 ./pytest.py -p
+check: all
+	python3 ./pytest.py -p $(CHECK_ARGS)
 
-check_serial: 
+check_serial: all
 	python3 ./pytest.py
 
 .PHONY: clean

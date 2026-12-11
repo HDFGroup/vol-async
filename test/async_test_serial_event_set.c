@@ -11,7 +11,11 @@ int print_dbg_msg = 1;
 static int
 link_iterate_cb(hid_t group_id, const char *link_name, const H5L_info2_t *info, void *_op_data)
 {
-    int *nlink = (int *)_op_data;
+    int *      nlink = (int *)_op_data;
+    H5G_info_t group_info;
+
+    if (H5Gget_info(group_id, &group_info) < 0 || group_info.nlinks != 2)
+        return H5_ITER_ERROR;
 
     ++(*nlink);
     fprintf(stderr, "nlink = %d, link_name = %s\n", *nlink, link_name);
@@ -113,10 +117,11 @@ main(int argc, char *argv[])
     }
 
     // attribute async test
-    attr0 = H5Acreate_async(dset0_id, "attr_0", H5T_NATIVE_INT, attr_space, H5P_DEFAULT, H5P_DEFAULT, es_id);
+    attr0 =
+        H5Acreate_async(dset0_id, "attr_0", H5T_NATIVE_SHORT, attr_space, H5P_DEFAULT, H5P_DEFAULT, es_id);
     attr1 = H5Acreate_async(dset1_id, "attr_1", H5T_NATIVE_INT, attr_space, H5P_DEFAULT, H5P_DEFAULT, es_id);
 
-    attr_data0 = 123456;
+    attr_data0 = 23456;
     attr_data1 = -654321;
     H5Awrite_async(attr0, H5T_NATIVE_INT, &attr_data0, es_id);
     H5Awrite_async(attr1, H5T_NATIVE_INT, &attr_data1, es_id);
@@ -147,6 +152,19 @@ main(int argc, char *argv[])
         ret = -1;
         goto done;
     }
+    /* An opened attribute has no extent cached from the create call. */
+    attr0      = H5Aopen(dset0_id, "attr_0", H5P_DEFAULT);
+    attr_data0 = -23456;
+    if (attr0 < 0 || H5Awrite_async(attr0, H5T_NATIVE_INT, &attr_data0, es_id) < 0 ||
+        H5Aread_async(attr0, H5T_NATIVE_INT, &attr_read_data0, es_id) < 0 ||
+        H5Aclose_async(attr0, es_id) < 0 ||
+        H5ESwait(es_id, H5ES_WAIT_FOREVER, &num_in_progress, &op_failed) < 0 || num_in_progress ||
+        op_failed || attr_read_data0 != attr_data0) {
+        fprintf(stderr, "Error reading back the converted value of the reopened attribute\n");
+        ret = -1;
+        goto done;
+    }
+
     if (print_dbg_msg)
         fprintf(stderr, "H5Aread data verified\n");
 
@@ -384,26 +402,24 @@ main(int argc, char *argv[])
     if (print_dbg_msg)
         fprintf(stderr, "H5Literate_async done\n");
 
-    if (print_dbg_msg)
-        fprintf(stderr, "H5ESwait start\n");
-    status = H5ESwait(es_id, H5ES_WAIT_FOREVER, &num_in_progress, &op_failed);
-    if (status < 0) {
-        fprintf(stderr, "Error with H5ESwait\n");
+    /* A synchronous close drains the file before the event set retires its requests. */
+    if (H5Dclose_async(dset0_id, es_id) < 0 || H5Dclose_async(dset1_id, es_id) < 0 ||
+        H5Gclose_async(grp_id, es_id) < 0 || H5Fclose(file_id) < 0) {
+        fprintf(stderr, "Error closing objects before the final event-set wait\n");
         ret = -1;
         goto done;
     }
-    if (print_dbg_msg)
-        fprintf(stderr, "H5ESwait done\n");
 
-    H5ESclose(es_id);
+    if (H5ESwait(es_id, H5ES_WAIT_FOREVER, &num_in_progress, &op_failed) < 0 || num_in_progress != 0 ||
+        op_failed || nlink != 2 || H5ESclose(es_id) < 0) {
+        fprintf(stderr, "Error retiring requests after file close\n");
+        ret = -1;
+        goto done;
+    }
 
     H5Pclose(async_fapl);
     H5Pclose(async_dxpl);
     H5Sclose(dspace_id);
-    H5Dclose(dset0_id);
-    H5Dclose(dset1_id);
-    H5Gclose(grp_id);
-    H5Fclose(file_id);
 
 done:
     if (data0_write != NULL)

@@ -44,6 +44,13 @@ def guess_mpi_cmd(mpi_tasks, cpu_allocation, verbose):
 
     return mpirun_cmd
 
+def print_failure_logs():
+    for path in ('async_vol_test.out', 'async_vol_test.err'):
+        with open(path, errors='replace') as log:
+            print(path, file=sys.stderr)
+            for line in log:
+                print(line, end='', file=sys.stderr)
+
 #------------------------------------------------
 def main_test(mpi_tasks=0, cpu_allocation="", run_parallel=False, verbose=False):
 
@@ -54,22 +61,36 @@ def main_test(mpi_tasks=0, cpu_allocation="", run_parallel=False, verbose=False)
     num_pass=0
     num_fail=0
 
-    serial_cases   = ['async_test_serial.exe', 'async_test_serial2.exe', 'async_test_multifile.exe', 'async_test_serial_event_set.exe', 'async_test_serial_event_set_error_stack.exe', 'async_test_serial_mdset.exe', 'async_test_compression.exe']
+    serial_cases = [
+        (['async_test_serial.exe'], {}),
+        (['async_test_serial2.exe'], {}),
+        (['async_test_multifile.exe'], {}),
+        (['async_test_serial_event_set.exe'], {}),
+        (['async_test_serial_event_set_error_stack.exe'], {}),
+        (['async_test_serial_mdset.exe'], {}),
+        (['async_test_compression.exe'], {}),
+        (['async_test_serial_waits.exe'], {}),
+        (['async_test_close_lifetime.exe'], {}),
+        (['async_test_cross_file_wait.exe'], {}),
+        (['async_test_close_lifetime.exe', 'failed-open'], {}),
+        (['async_test_serial_mdset.exe'], {'HDF5_ASYNC_DISABLE_IMPLICIT_NON_DSET_RW': '1'}),
+    ]
     parallel_cases = ['async_test_parallel.exe', 'async_test_parallel2.exe', 'async_test_parallel3.exe', 'async_test_parallel4.exe', 'async_test_parallel5.exe', 'async_test_parallel_merge.exe']
     
     print("Running serial tests")
 
-    for qq in range(len(serial_cases)):
+    for args, overrides in serial_cases:
         num_test = num_test+1
 
-        test_case = serial_cases[qq]
-        run_cmd = './' + test_case
+        test_case = ' '.join(list(overrides) + args)
+        run_cmd = ['./' + args[0]] + args[1:]
 
         stdout_file = open('async_vol_test.out', 'wt')
         stderr_file = open('async_vol_test.err', 'wt')
 
         status = subprocess.run(
                     run_cmd,
+                    env=dict(os.environ, **overrides),
                     stdout=stdout_file,
                     stderr=stderr_file,
                  )
@@ -80,6 +101,7 @@ def main_test(mpi_tasks=0, cpu_allocation="", run_parallel=False, verbose=False)
         if status.returncode!=0:
             print('ERROR: Test', test_case, ': returned non-zero exit status=', status.returncode, 'aborting test')
             print('run_cmd=', run_cmd)
+            print_failure_logs()
             return False 
 
         if success:        
@@ -115,7 +137,8 @@ def main_test(mpi_tasks=0, cpu_allocation="", run_parallel=False, verbose=False)
             if status.returncode!=0:
                 print('ERROR: Test', test_case, ': returned non-zero exit status=', status.returncode, 'aborting test')
                 print('run_cmd=', run_cmd)
-                return False 
+                print_failure_logs()
+                return False
 
             if success:        
                 print('Test #', num_test, ":", test_case, 'PASSED')
@@ -159,5 +182,5 @@ if __name__ == "__main__":
         cpu_allocation=args.cpu_allocation
 
     if not main_test(mpi_tasks, cpu_allocation, run_parallel, verbose):
-        print("pytest was unsuccessful")
+        sys.exit("pytest was unsuccessful")
 

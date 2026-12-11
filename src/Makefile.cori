@@ -42,12 +42,13 @@ STATLIB = libasynchdf5.a
 all: $(DYNLIB) $(STATLIB)
 
 $(DYNOBJ): $(DYNSRC) $(DYNHDR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(DYNLIB): $(DYNOBJ)
 	$(CC) $(CFLAGS) $(DYNLDFLAGS) $^ -o $@
 
 $(STATOBJ): $(STATSRC)
-	$(CC) -c $(CFLAGS) $^
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(STATLIB): $(STATOBJ)
 	$(AR) $(ARFLAGS) $@ $^
