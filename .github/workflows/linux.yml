@@ -144,6 +144,17 @@ jobs:
             -DCMAKE_C_COMPILER=mpicc ..
           make -j && make install
           
+          # Keep failures from any rank in the upstream driver's summary.
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          driver = Path("../testpar/API/H5_api_test_parallel.c")
+          source = driver.read_text()
+          reduction = "MPI_Allreduce(MPI_IN_PLACE, &n_tests_failed_g, 1, MPI_UNSIGNED_LONG_LONG, MPI_MIN,"
+          if source.count(reduction) != 1:
+              raise SystemExit("Expected one HDF5 parallel failure-count reduction")
+          driver.write_text(source.replace(reduction, reduction.replace("MPI_MIN", "MPI_MAX")))
+          PYTHON
+
           # Build just the API test drivers against the same HDF5 library.
           cmake -DBUILD_TESTING=ON -DHDF5_TEST_API=ON -DHDF5_TEST_API_ENABLE_ASYNC=ON ..
           cmake --build . --target h5_api_test h5_api_test_parallel -j 2
@@ -180,7 +191,12 @@ jobs:
 
           # Exercise committed datatype sharing and pending file introspection.
           "$mydir/hdf5/build/bin/h5_api_test" attribute
-          mpiexec -n 2 "$mydir/hdf5/build/bin/h5_api_test_parallel" async
+          # HDF5 1.14.5 reports parallel test failures with exit status zero.
+          set -o pipefail
+          mpiexec -n 2 "$mydir/hdf5/build/bin/h5_api_test_parallel" async 2>&1 | tee parallel-async.log
+          if grep -Eq '\*FAILED\*|HDF5-DIAG|[1-9][0-9]*/[0-9]+ .*API tests did not pass' parallel-async.log; then
+            exit 1
+          fi
 
           # Run serial and parallel tests
           date
