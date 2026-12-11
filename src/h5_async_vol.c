@@ -4845,6 +4845,20 @@ H5VL_async_task_wait(async_task_t *task)
     return task ? block_and_wait_task(task, __func__) : 0;
 }
 
+/* H5Tcopy detaches a committed type from its file. Keep its ID alive until
+ * the create task calls H5Tclose. Transient types still need a snapshot. */
+static hid_t
+retain_create_type(hid_t type_id)
+{
+    htri_t committed = H5Tcommitted(type_id);
+
+    if (committed < 0)
+        return H5I_INVALID_HID;
+    if (committed)
+        return H5Iinc_ref(type_id) < 0 ? H5I_INVALID_HID : type_id;
+    return H5Tcopy(type_id);
+}
+
 static void
 async_attr_create_fn(void *foo)
 {
@@ -5053,13 +5067,17 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with loc_by_idx.lapl_id\n", __func__);
         goto error;
     }
+    if (type_id > 0 && (args->type_id = retain_create_type(type_id)) < 0) {
+        release_async_task(async_task, __func__);
+        H5VL_async_free_obj(async_obj, __func__);
+        free(args);
+        return NULL;
+    }
     args->obj        = parent_obj->under_object;
     args->loc_params = (H5VL_loc_params_t *)calloc(1, sizeof(*loc_params));
     dup_loc_param(args->loc_params, loc_params);
     if (NULL != name)
         args->name = strdup(name);
-    if (type_id > 0)
-        args->type_id = H5Tcopy(type_id);
     if (space_id > 0)
         args->space_id = H5Scopy(space_id);
     if (acpl_id > 0)
@@ -7503,6 +7521,12 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with loc_by_idx.lapl_id\n", __func__);
         goto error;
     }
+    if (type_id > 0 && (args->type_id = retain_create_type(type_id)) < 0) {
+        release_async_task(async_task, __func__);
+        H5VL_async_free_obj(async_obj, __func__);
+        free(args);
+        return NULL;
+    }
     args->obj = parent_obj->under_object;
     if (sizeof(*loc_params) > 0) {
         args->loc_params = (H5VL_loc_params_t *)calloc(1, sizeof(*loc_params));
@@ -7514,8 +7538,6 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
         args->name = strdup(name);
     if (lcpl_id > 0)
         args->lcpl_id = H5Pcopy(lcpl_id);
-    if (type_id > 0)
-        args->type_id = H5Tcopy(type_id);
     if (space_id > 0)
         args->space_id = H5Scopy(space_id);
     if (dcpl_id > 0)
@@ -21404,13 +21426,11 @@ H5VL_async_introspect_get_conn_cls(void *obj, H5VL_get_conn_lvl_t lvl, const H5V
         ret_value = 0;
     } /* end if */
     else {
-        if (NULL == o->under_object) {
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s, o->under_object is NULL\n", __func__);
-            H5VL_async_start();
-            H5VL_async_object_wait(o);
-        }
-        if (0 == o->under_vol_id) {
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s, o->under_vol_id is 0\n", __func__);
+        /* H5VLobject_is_native can query a pending file. Wait for creation
+         * without globally resuming a paused queue. */
+        if (!o->under_object) {
+            if (H5VL_async_task_wait(o->create_task) < 0 || !o->under_object)
+                return -1;
         }
         ret_value = H5VLintrospect_get_conn_cls(o->under_object, o->under_vol_id, lvl, conn_cls);
     }
