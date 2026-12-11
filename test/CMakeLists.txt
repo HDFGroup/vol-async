@@ -32,6 +32,7 @@ set(tests
     async_test_serial_waits
     async_test_close_lifetime
     async_test_cross_file_wait
+    async_test_progress
     async_test_compression
 )
 
@@ -87,6 +88,10 @@ foreach(test ${tests} ${tests_p})
         ENVIRONMENT "HDF5_VOL_CONNECTOR=async under_vol=0\;under_info={}"
     )
 endforeach()
+
+find_package(Threads REQUIRED)
+target_link_libraries(async_test_progress.exe PRIVATE Threads::Threads)
+set_tests_properties(async_test_progress PROPERTIES TIMEOUT 60)
 
 # Exercise direct metadata calls immediately after asynchronous file creation.
 add_test(NAME async_test_mdset_direct_metadata COMMAND async_test_serial_mdset.exe)

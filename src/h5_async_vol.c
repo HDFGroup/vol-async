@@ -209,6 +209,7 @@ typedef struct H5VL_async_t {
 typedef struct async_qhead_t {
     ABT_mutex     head_mutex;
     async_task_t *queue;
+    async_task_t *first_pending; /* Skip completed history retained until file close. */
     async_task_t *active;
     unsigned int  blocking_waiters;
     bool          dispatch_requested;
@@ -230,6 +231,7 @@ typedef struct async_instance_t {
     bool          ex_dclose;             /* Delay background thread execution until dset close */
     atomic_bool   start_abt_push;        /* Start pushing tasks to Argobots pool */
     bool          prev_push_state;       /* Previous state of start_abt_push before a change*/
+    atomic_bool   explicit_pause;        /* H5Fpause/H5Dpause persist across DXPL changes. */
     atomic_bool   pause;                 /* Pause background thread execution */
     bool          disable_implicit_file; /* Disable implicit async execution globally */
     bool          disable_implicit;      /* Disable implicit async execution for dxpl */
@@ -1390,6 +1392,7 @@ async_instance_init(int backing_thread_count)
     aid->ex_fclose       = false;
     aid->ex_gclose       = false;
     aid->ex_dclose       = false;
+    atomic_init(&aid->explicit_pause, false);
     atomic_init(&aid->pause, false);
     atomic_init(&aid->start_abt_push, false);
     aid->disable_implicit        = false;
@@ -1928,8 +1931,10 @@ H5VL_async_term(void)
     func_log(__func__, "ASYNC VOL terminate");
 
     /* Wait for all operations to complete */
-    if (async_instance_g)
-        async_instance_g->pause = false;
+    if (async_instance_g) {
+        async_instance_g->explicit_pause = false;
+        async_instance_g->pause          = false;
+    }
     async_waitall(0);
 
     /* Shut down Argobots */
@@ -2282,10 +2287,15 @@ task_is_ready(const async_task_t *task)
 static void
 publish_task_completion(async_task_t *task)
 {
-    async_instance_g->qhead.blocking_waiters -= task->waiters;
+    async_qhead_t *qhead = &async_instance_g->qhead;
+    qhead->blocking_waiters -= task->waiters;
     task->waiters     = 0;
     task->in_abt_pool = false;
     task->is_done     = true;
+    /* Completion can be out of order for canceled or dependent tasks.
+     * Only completed entries may be removed from the live queue. */
+    while (qhead->first_pending && qhead->first_pending->is_done)
+        qhead->first_pending = qhead->first_pending->next;
     ABT_eventual_set(task->eventual, NULL, 0);
 }
 
@@ -2296,10 +2306,11 @@ dispatch_ready_task(async_qhead_t *qhead, ABT_pool pool, const char *call_func)
     async_task_t *task;
     herr_t        ret = 0;
 
-    if (qhead->active || (async_instance_g->pause && !qhead->blocking_waiters))
+    if (qhead->active ||
+        ((async_instance_g->explicit_pause || async_instance_g->pause) && !qhead->blocking_waiters))
         return 0;
 
-    DL_FOREACH(qhead->queue, task)
+    DL_FOREACH(qhead->first_pending, task)
     {
         if (task->is_done || !task_is_ready(task))
             continue;
@@ -2454,6 +2465,8 @@ add_task_to_queue(async_qhead_t *qhead, async_task_t *task, task_type_t task_typ
 
     func_log(__func__, "add task to queue");
     DL_APPEND(qhead->queue, task);
+    if (!qhead->first_pending)
+        qhead->first_pending = task;
 
     if (ABT_mutex_unlock(qhead->head_mutex) != ABT_SUCCESS)
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with ABT_mutex_unlock\n", __func__);
@@ -2575,7 +2588,7 @@ wait_for_queued_tasks(H5VL_async_t *obj, bool file_scope)
     if (ABT_mutex_lock(qhead->head_mutex) != ABT_SUCCESS)
         return -1;
 
-    DL_FOREACH(qhead->queue, task)
+    DL_FOREACH(qhead->first_pending, task)
     if (task_matches_wait(task, obj, file_scope))
         count++;
 
@@ -2586,7 +2599,7 @@ wait_for_queued_tasks(H5VL_async_t *obj, bool file_scope)
             return -1;
         }
 
-        DL_FOREACH(qhead->queue, task)
+        DL_FOREACH(qhead->first_pending, task)
         {
             if (task_matches_wait(task, obj, file_scope)) {
                 retain_async_task(task);
@@ -2639,6 +2652,7 @@ herr_t
 H5VL_async_start()
 {
     assert(async_instance_g);
+    async_instance_g->explicit_pause = false;
     async_instance_g->start_abt_push = true;
     async_instance_g->pause          = false;
     return push_task_to_abt_pool(&async_instance_g->qhead, async_instance_g->pool, __func__);
@@ -2661,7 +2675,7 @@ H5VL_async_pause()
 {
     assert(async_instance_g);
     async_instance_g->start_abt_push = false;
-    async_instance_g->pause          = true;
+    async_instance_g->explicit_pause = true;
     return 0;
 }
 
@@ -4803,7 +4817,8 @@ block_and_wait_task(async_task_t *async_task, const char *call_func)
             fprintf(fout_g, "  [ASYNC VOL ERROR] %s H5TSmutex_acquire failed\n", call_func);
             ret_val = -1;
         }
-        usleep(1000);
+        if (!acquired)
+            usleep(1000);
     }
 
     func_log_int1(call_func, "re-acquired global lock, count", mutex_count);
@@ -4843,6 +4858,40 @@ herr_t
 H5VL_async_task_wait(async_task_t *task)
 {
     return task ? block_and_wait_task(task, __func__) : 0;
+}
+
+/* H5Tcopy detaches a committed type from its file. Keep its ID alive until
+ * the create task calls H5Tclose. Transient types still need a snapshot. */
+static hid_t
+retain_create_type(hid_t type_id)
+{
+    htri_t committed = H5Tcommitted(type_id);
+
+    if (committed < 0)
+        return H5I_INVALID_HID;
+    if (committed)
+        return H5Iinc_ref(type_id) < 0 ? H5I_INVALID_HID : type_id;
+    return H5Tcopy(type_id);
+}
+
+static void
+free_attr_create_args(void *data)
+{
+    async_attr_create_args_t *args = data;
+
+    free_owned_loc_param(args->loc_params);
+    free(args->name);
+    if (args->type_id > 0)
+        H5Tclose(args->type_id);
+    if (args->space_id > 0)
+        H5Sclose(args->space_id);
+    if (args->acpl_id > 0)
+        H5Pclose(args->acpl_id);
+    if (args->aapl_id > 0)
+        H5Pclose(args->aapl_id);
+    if (args->dxpl_id > 0)
+        H5Pclose(args->dxpl_id);
+    free(args);
 }
 
 static void
@@ -4952,19 +5001,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_owned_loc_param(args->loc_params);
-    free(args->name);
-    if (args->type_id > 0)
-        H5Tclose(args->type_id);
-    if (args->space_id > 0)
-        H5Sclose(args->space_id);
-    if (args->acpl_id > 0)
-        H5Pclose(args->acpl_id);
-    if (args->aapl_id > 0)
-        H5Pclose(args->aapl_id);
-    if (args->dxpl_id > 0)
-        H5Pclose(args->dxpl_id);
-    free(args);
+    free_attr_create_args(args);
     task->args = NULL;
 
     if (is_lock == 1) {
@@ -5053,13 +5090,17 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with loc_by_idx.lapl_id\n", __func__);
         goto error;
     }
+    if (type_id > 0 && (args->type_id = retain_create_type(type_id)) < 0) {
+        release_async_task(async_task, __func__);
+        H5VL_async_free_obj(async_obj, __func__);
+        free(args);
+        return NULL;
+    }
     args->obj        = parent_obj->under_object;
     args->loc_params = (H5VL_loc_params_t *)calloc(1, sizeof(*loc_params));
     dup_loc_param(args->loc_params, loc_params);
     if (NULL != name)
         args->name = strdup(name);
-    if (type_id > 0)
-        args->type_id = H5Tcopy(type_id);
     if (space_id > 0)
         args->space_id = H5Scopy(space_id);
     if (acpl_id > 0)
@@ -5095,6 +5136,7 @@ async_attr_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL_lo
         goto error;
     }
 
+    async_task->free_args    = free_attr_create_args;
     async_task->func         = async_attr_create_fn;
     async_task->args         = args;
     async_task->op           = WRITE;
@@ -7066,6 +7108,11 @@ async_attr_close_fn(void *foo)
         }
         else {
             if (check_parent_task(task->parent_obj) != 0) {
+                /* A canceled create has no underlying handle to close. */
+                if (task->parent_obj->create_task->canceled) {
+                    status = 0;
+                    goto done;
+                }
                 /* An accepted async close consumes the wrapper even when its
                  * create failed and there is no underlying object to close. */
                 release_unopened = args->asynchronous;
@@ -7311,6 +7358,28 @@ error:
 } // End async_attr_close
 
 static void
+free_dataset_create_args(void *data)
+{
+    async_dataset_create_args_t *args = data;
+
+    free_owned_loc_param(args->loc_params);
+    free(args->name);
+    if (args->lcpl_id > 0)
+        H5Pclose(args->lcpl_id);
+    if (args->type_id > 0)
+        H5Tclose(args->type_id);
+    if (args->space_id > 0)
+        H5Sclose(args->space_id);
+    if (args->dcpl_id > 0)
+        H5Pclose(args->dcpl_id);
+    if (args->dapl_id > 0)
+        H5Pclose(args->dapl_id);
+    if (args->dxpl_id > 0)
+        H5Pclose(args->dxpl_id);
+    free(args);
+}
+
+static void
 async_dataset_create_fn(void *foo)
 {
     void *                       obj;
@@ -7418,22 +7487,7 @@ done:
         fprintf(fout_g, "  [      ABT ERROR] %s H5VLfree_lib_state failed\n", __func__);
     task->h5_state = NULL;
 
-    free_owned_loc_param(args->loc_params);
-    free(args->name);
-    args->name = NULL;
-    if (args->lcpl_id > 0)
-        H5Pclose(args->lcpl_id);
-    if (args->type_id > 0)
-        H5Tclose(args->type_id);
-    if (args->space_id > 0)
-        H5Sclose(args->space_id);
-    if (args->dcpl_id > 0)
-        H5Pclose(args->dcpl_id);
-    if (args->dapl_id > 0)
-        H5Pclose(args->dapl_id);
-    if (args->dxpl_id > 0)
-        H5Pclose(args->dxpl_id);
-    free(args);
+    free_dataset_create_args(args);
     task->args = NULL;
 
     if (is_lock == 1) {
@@ -7503,6 +7557,12 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
         fprintf(fout_g, "  [ASYNC VOL ERROR] %s with loc_by_idx.lapl_id\n", __func__);
         goto error;
     }
+    if (type_id > 0 && (args->type_id = retain_create_type(type_id)) < 0) {
+        release_async_task(async_task, __func__);
+        H5VL_async_free_obj(async_obj, __func__);
+        free(args);
+        return NULL;
+    }
     args->obj = parent_obj->under_object;
     if (sizeof(*loc_params) > 0) {
         args->loc_params = (H5VL_loc_params_t *)calloc(1, sizeof(*loc_params));
@@ -7514,8 +7574,6 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
         args->name = strdup(name);
     if (lcpl_id > 0)
         args->lcpl_id = H5Pcopy(lcpl_id);
-    if (type_id > 0)
-        args->type_id = H5Tcopy(type_id);
     if (space_id > 0)
         args->space_id = H5Scopy(space_id);
     if (dcpl_id > 0)
@@ -7555,6 +7613,7 @@ async_dataset_create(async_instance_t *aid, H5VL_async_t *parent_obj, const H5VL
         goto error;
     }
 
+    async_task->free_args    = free_dataset_create_args;
     async_task->func         = async_dataset_create_fn;
     async_task->args         = args;
     async_task->op           = WRITE;
@@ -9595,6 +9654,11 @@ async_dataset_close_fn(void *foo)
         }
         else {
             if (check_parent_task(task->parent_obj) != 0) {
+                /* A canceled create has no underlying handle to close. */
+                if (task->parent_obj->create_task->canceled) {
+                    status = 0;
+                    goto done;
+                }
                 /* An accepted async close consumes the wrapper even when its
                  * create failed and there is no underlying object to close. */
                 release_unopened = args->asynchronous;
@@ -19728,7 +19792,7 @@ H5VL_async_has_pending_dset_ops(H5VL_async_t *dset_obj, const char *func_name)
         return -1;
     }
 
-    DL_FOREACH(async_instance_g->qhead.queue, task_elt)
+    DL_FOREACH(async_instance_g->qhead.first_pending, task_elt)
     {
         if (task_matches_wait(task_elt, dset_obj, false)) {
             ret_value = 1;
@@ -21404,13 +21468,11 @@ H5VL_async_introspect_get_conn_cls(void *obj, H5VL_get_conn_lvl_t lvl, const H5V
         ret_value = 0;
     } /* end if */
     else {
-        if (NULL == o->under_object) {
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s, o->under_object is NULL\n", __func__);
-            H5VL_async_start();
-            H5VL_async_object_wait(o);
-        }
-        if (0 == o->under_vol_id) {
-            fprintf(fout_g, "  [ASYNC VOL ERROR] %s, o->under_vol_id is 0\n", __func__);
+        /* H5VLobject_is_native can query a pending file. Wait for creation
+         * without globally resuming a paused queue. */
+        if (!o->under_object) {
+            if (H5VL_async_task_wait(o->create_task) < 0 || !o->under_object)
+                return -1;
         }
         ret_value = H5VLintrospect_get_conn_cls(o->under_object, o->under_vol_id, lvl, conn_cls);
     }
