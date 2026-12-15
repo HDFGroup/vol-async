@@ -37,7 +37,7 @@ SRC = async_test_serial.c async_test_serial2.c async_test_multifile.c async_test
       async_test_parallel.c async_test_parallel2.c async_test_parallel3.c async_test_parallel4.c async_test_parallel5.c \
       async_test_parallel_merge.c async_test_compression.c
 
-SRC += async_test_serial_waits.c async_test_close_lifetime.c async_test_cross_file_wait.c
+SRC += async_test_serial_waits.c async_test_close_lifetime.c async_test_cross_file_wait.c async_test_progress.c
 
 OBJ = $(SRC:.c=.o)
 EXE = $(SRC:.c=.exe)

@@ -23,12 +23,22 @@ Besides the HDF5 EventSet and asynchronous I/O operation APIs, the async VOL con
     // the dxpl is used by another HDF5 function call.
     herr_t H5Pset_dxpl_pause(hid_t dxpl, hbool_t is_pause);
 
-* Pause/restart all async operations.
+* Pause or restart background execution across the connector.
+
+An explicit pause applies to all files and persists across changes of transfer
+property list, including calls with ``H5P_DEFAULT``. Operations already dispatched
+can finish. Blocking operations and waits that require completion can still
+drive the queue. Use either start call to resume background execution.
+A pause set only through ``H5Pset_dxpl_pause`` follows the current transfer
+property list.
 
 .. code-block::
 
     // Retrieve the pause flag.
     herr_t H5Pget_dxpl_pause(hid_t dxpl, hbool_t *is_pause);
+
+    herr_t H5Fpause(hid_t file_id, hid_t dxpl_id);
+    herr_t H5Dpause(hid_t dset_id, hid_t dxpl_id);
 
     // Restart all paused operations, takes effect immediately.
     herr_t H5Fstart(hid_t file_id, hid_t dxpl_id);

@@ -72,6 +72,7 @@ def main_test(mpi_tasks=0, cpu_allocation="", run_parallel=False, verbose=False)
         (['async_test_serial_waits.exe'], {}),
         (['async_test_close_lifetime.exe'], {}),
         (['async_test_cross_file_wait.exe'], {}),
+        (['async_test_progress.exe'], {}),
         (['async_test_close_lifetime.exe', 'failed-open'], {}),
         (['async_test_serial_mdset.exe'], {'HDF5_ASYNC_DISABLE_IMPLICIT_NON_DSET_RW': '1'}),
     ]
